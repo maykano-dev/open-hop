@@ -191,6 +191,9 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
             if let Some((x, y, _)) = crate::wins::gnome::pointer() {
                 return Some((x, y));
             }
+            if let Some(pos) = linux_wayland::last_pointer_pos() {
+                return Some(pos);
+            }
         }
         use x11rb::protocol::xproto::ConnectionExt as _;
         return with_x11(|conn, root| {

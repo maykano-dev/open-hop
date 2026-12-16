@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.2.1
+
+### Fixed
+- **Wayland mouse sharing when GNOME Shell helper is inactive (and on KDE/Sway/Hyprland):** Added compositor-independent passive `/dev/input/event*` mouse & touchpad edge tracking while ungrabbed, so moving your pointer off a screen edge from a Wayland PC works immediately even when `dev.openhop.Shell` is inactive or on non-GNOME Wayland desktops (instead of stalling on XWayland `query_pointer`).
+
 ## v2.2.0
 
 ### New

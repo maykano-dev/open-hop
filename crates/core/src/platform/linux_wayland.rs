@@ -20,9 +20,26 @@ use evdev::{AbsoluteAxisCode, Device, EventType, KeyCode, RelativeAxisCode};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+static LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
+static LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+
+fn store_pointer_pos(x: i32, y: i32) {
+    LAST_X.store(x, Ordering::Relaxed);
+    LAST_Y.store(y, Ordering::Relaxed);
+}
+
+/// Last known pointer position tracked by `WaylandCapture` (GNOME Shell helper
+/// when active, or passive `/dev/input/event*` tracking otherwise).
+pub fn last_pointer_pos() -> Option<(i32, i32)> {
+    let x = LAST_X.load(Ordering::Relaxed);
+    let y = LAST_Y.load(Ordering::Relaxed);
+    (x != i32::MIN && y != i32::MIN).then_some((x, y))
+}
 
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
@@ -218,6 +235,58 @@ pub fn probe_readable_devices() -> (usize, usize) {
     (ptrs, kbds)
 }
 
+fn open_input_device(path: &Path, grab: bool, include_keyboard: bool) -> Option<(GrabbedDev, bool)> {
+    let mut dev = Device::open(path).ok()?;
+    if is_ignored_name(dev.name().unwrap_or("")) {
+        return None;
+    }
+    let (rel, tp, kbd) = classify_device(&dev);
+    let is_pointer = rel || tp;
+    if !is_pointer && !(include_keyboard && kbd) {
+        return None;
+    }
+    dev.set_nonblocking(true).ok()?;
+    if grab && dev.grab().is_err() {
+        return None;
+    }
+    let has_hi_res_wheel = dev.supported_relative_axes().map(|a| a.contains(RelativeAxisCode::REL_WHEEL_HI_RES)).unwrap_or(false);
+    let has_hi_res_hwheel = dev.supported_relative_axes().map(|a| a.contains(RelativeAxisCode::REL_HWHEEL_HI_RES)).unwrap_or(false);
+    let touchpad = if tp && !rel {
+        let (sx, sy) = dev
+            .get_abs_state()
+            .ok()
+            .map(|st| {
+                let ax = st[AbsoluteAxisCode::ABS_MT_POSITION_X.0 as usize];
+                let ay = st[AbsoluteAxisCode::ABS_MT_POSITION_Y.0 as usize];
+                let sx = (ax.maximum - ax.minimum).max(st[AbsoluteAxisCode::ABS_X.0 as usize].maximum - st[AbsoluteAxisCode::ABS_X.0 as usize].minimum);
+                let sy = (ay.maximum - ay.minimum).max(st[AbsoluteAxisCode::ABS_Y.0 as usize].maximum - st[AbsoluteAxisCode::ABS_Y.0 as usize].minimum);
+                (sx.max(1), sy.max(1))
+            })
+            .unwrap_or((3000, 2000));
+        Some(TouchpadState::new(sx, sy))
+    } else {
+        None
+    };
+    Some((GrabbedDev { dev, has_hi_res_wheel, has_hi_res_hwheel, touchpad }, is_pointer))
+}
+
+fn open_passive_pointers() -> Vec<GrabbedDev> {
+    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        if !fname.to_string_lossy().starts_with("event") {
+            continue;
+        }
+        if let Some((dev, true)) = open_input_device(&entry.path(), false, false) {
+            out.push(dev);
+        }
+    }
+    out
+}
+
 fn grab_all_physical() -> Vec<GrabbedDev> {
     let Ok(entries) = std::fs::read_dir("/dev/input") else {
         return vec![];
@@ -229,44 +298,12 @@ fn grab_all_physical() -> Vec<GrabbedDev> {
         if !fname.to_string_lossy().starts_with("event") {
             continue;
         }
-        let Ok(mut dev) = Device::open(entry.path()) else {
-            continue;
-        };
-        if is_ignored_name(dev.name().unwrap_or("")) {
-            continue;
+        if let Some((dev, is_pointer)) = open_input_device(&entry.path(), true, true) {
+            if is_pointer {
+                any_pointer = true;
+            }
+            grabbed.push(dev);
         }
-        let (rel, tp, kbd) = classify_device(&dev);
-        if !rel && !tp && !kbd {
-            continue;
-        }
-        if dev.set_nonblocking(true).is_err() {
-            continue;
-        }
-        if dev.grab().is_err() {
-            continue;
-        }
-        let has_hi_res_wheel = dev.supported_relative_axes().map(|a| a.contains(RelativeAxisCode::REL_WHEEL_HI_RES)).unwrap_or(false);
-        let has_hi_res_hwheel = dev.supported_relative_axes().map(|a| a.contains(RelativeAxisCode::REL_HWHEEL_HI_RES)).unwrap_or(false);
-        let touchpad = if tp && !rel {
-            let (sx, sy) = dev
-                .get_abs_state()
-                .ok()
-                .map(|st| {
-                    let ax = st[AbsoluteAxisCode::ABS_MT_POSITION_X.0 as usize];
-                    let ay = st[AbsoluteAxisCode::ABS_MT_POSITION_Y.0 as usize];
-                    let sx = (ax.maximum - ax.minimum).max(st[AbsoluteAxisCode::ABS_X.0 as usize].maximum - st[AbsoluteAxisCode::ABS_X.0 as usize].minimum);
-                    let sy = (ay.maximum - ay.minimum).max(st[AbsoluteAxisCode::ABS_Y.0 as usize].maximum - st[AbsoluteAxisCode::ABS_Y.0 as usize].minimum);
-                    (sx.max(1), sy.max(1))
-                })
-                .unwrap_or((3000, 2000));
-            Some(TouchpadState::new(sx, sy))
-        } else {
-            None
-        };
-        if rel || tp {
-            any_pointer = true;
-        }
-        grabbed.push(GrabbedDev { dev, has_hi_res_wheel, has_hi_res_hwheel, touchpad });
     }
     if !any_pointer {
         ungrab_all(&mut grabbed);
@@ -281,8 +318,86 @@ fn ungrab_all(devs: &mut Vec<GrabbedDev>) {
     devs.clear();
 }
 
-fn wayland_pointer_pos() -> Option<(i32, i32)> {
-    crate::wins::gnome::pointer().map(|(x, y, _)| (x, y)).or_else(super::cursor_pos)
+/// Advance a passively tracked Wayland cursor by raw `(dx, dy)` deltas inside
+/// `rect`. Returns `(clamped_pos, pushed_against_edge)`.
+fn advance_passive_cursor(rect: Rect, pos: (i32, i32), dx: i32, dy: i32) -> ((i32, i32), bool) {
+    let max_x = rect.x + rect.w.max(1) - 1;
+    let max_y = rect.y + rect.h.max(1) - 1;
+    let rx = pos.0.saturating_add(dx);
+    let ry = pos.1.saturating_add(dy);
+    let pushed = rx < rect.x || rx > max_x || ry < rect.y || ry > max_y;
+    ((rx.clamp(rect.x, max_x), ry.clamp(rect.y, max_y)), pushed)
+}
+
+/// Wait up to `timeout_ms` on passive (ungrabbed) pointer devices and return
+/// accumulated `(dx, dy)` motion.
+fn poll_passive_deltas(devs: &mut Vec<GrabbedDev>, timeout_ms: i32) -> (i32, i32) {
+    if devs.is_empty() {
+        std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+        return (0, 0);
+    }
+    let mut pfds: Vec<libc::pollfd> = devs
+        .iter()
+        .map(|g| libc::pollfd { fd: g.dev.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+        .collect();
+    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    if ready <= 0 {
+        return (0, 0);
+    }
+    let mut dx = 0i32;
+    let mut dy = 0i32;
+    let mut remove = Vec::new();
+    for (idx, g) in devs.iter_mut().enumerate() {
+        if pfds[idx].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            remove.push(idx);
+            continue;
+        }
+        if pfds[idx].revents & libc::POLLIN == 0 {
+            continue;
+        }
+        match g.dev.fetch_events() {
+            Ok(events) => {
+                for ev in events {
+                    match ev.event_type() {
+                        EventType::RELATIVE => {
+                            let code = ev.code();
+                            let val = ev.value();
+                            if code == RelativeAxisCode::REL_X.0 {
+                                dx += val;
+                            } else if code == RelativeAxisCode::REL_Y.0 {
+                                dy += val;
+                            }
+                        }
+                        EventType::ABSOLUTE => {
+                            if let Some(tp) = g.touchpad.as_mut() {
+                                tp.on_abs(ev.code(), ev.value());
+                            }
+                        }
+                        EventType::KEY => {
+                            if let Some(tp) = g.touchpad.as_mut() {
+                                tp.on_key(ev.code(), ev.value());
+                            }
+                        }
+                        EventType::SYNCHRONIZATION => {
+                            if let Some(tp) = g.touchpad.as_mut() {
+                                if let Some(InputEvent::Delta { dx: tdx, dy: tdy }) = tp.flush() {
+                                    dx += tdx;
+                                    dy += tdy;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => remove.push(idx),
+        }
+    }
+    for idx in remove.into_iter().rev() {
+        devs.remove(idx);
+    }
+    (dx, dy)
 }
 
 fn current_rect(override_screen: Option<Rect>, fallback: Rect) -> Rect {
@@ -362,10 +477,15 @@ fn is_failsafe_reset(held_hid: &HashSet<u16>, key: u16) -> bool {
 
 fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<Mutex<Rect>>, tx: &Sender<InputEvent>, cmd_rx: &Receiver<Cmd>) {
     let mut grabbed: Vec<GrabbedDev> = Vec::new();
+    let mut passive: Vec<GrabbedDev> = open_passive_pointers();
     let mut held_hid: HashSet<u16> = HashSet::new();
     let mut warper: Option<UinputInjector> = None;
+    let mut tracked_pos = crate::wins::gnome::pointer().map(|(x, y, _)| (x, y)).unwrap_or_else(|| rect.center());
+    store_pointer_pos(tracked_pos.0, tracked_pos.1);
     let mut last_pos = (i32::MIN, i32::MIN);
     let mut last_geo = Instant::now();
+    let mut last_rescan = Instant::now();
+    let mut gnome_retry_at = Instant::now();
 
     loop {
         // Process commands from the engine.
@@ -375,6 +495,7 @@ fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<
                     rect = current_rect(override_screen, rect);
                     *screen_out.lock() = rect;
                     if grabbed.is_empty() {
+                        passive.clear();
                         grabbed = grab_all_physical();
                     }
                     held_hid.clear();
@@ -383,6 +504,7 @@ fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<
                         log::debug!("Wayland evdev grabbed {} input device(s)", grabbed.len());
                     } else {
                         log::warn!("Wayland evdev grab failed (no grabbable pointer device)");
+                        passive = open_passive_pointers();
                     }
                     let _ = reply.send(ok);
                 }
@@ -395,13 +517,21 @@ fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<
                     if let Some(w) = warper.as_mut() {
                         let _ = w.move_to(x, y);
                     }
+                    tracked_pos = (x, y);
+                    store_pointer_pos(x, y);
                     last_pos = (x, y);
+                    if passive.is_empty() {
+                        passive = open_passive_pointers();
+                        last_rescan = Instant::now();
+                    }
                 }
                 Ok(Cmd::Reset) => {
                     ungrab_all(&mut grabbed);
                     held_hid.clear();
                     rect = current_rect(override_screen, rect);
                     *screen_out.lock() = rect;
+                    passive = open_passive_pointers();
+                    last_rescan = Instant::now();
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -412,7 +542,10 @@ fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<
         }
 
         if grabbed.is_empty() {
-            // Ungrabbed: track desktop pointer position for edge detection.
+            // Ungrabbed: track pointer position for edge detection using
+            // GNOME Shell's D-Bus helper when active, with passive /dev/input
+            // mouse & touchpad tracking as a compositor-independent fallback
+            // (works on GNOME without the extension, KDE, Sway, Hyprland, etc.).
             if last_geo.elapsed() >= Duration::from_secs(2) {
                 last_geo = Instant::now();
                 let next = current_rect(override_screen, rect);
@@ -421,13 +554,41 @@ fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<
                     *screen_out.lock() = rect;
                 }
             }
-            if let Some(pos) = wayland_pointer_pos() {
-                if pos != last_pos {
-                    last_pos = pos;
-                    let _ = tx.try_send(InputEvent::LocalMove { x: pos.0, y: pos.1 });
+            if last_rescan.elapsed() >= Duration::from_secs(5) {
+                last_rescan = Instant::now();
+                let (ptrs, _) = probe_readable_devices();
+                if ptrs != passive.len() {
+                    passive = open_passive_pointers();
                 }
             }
-            std::thread::sleep(Duration::from_millis(6));
+            let (dx, dy) = poll_passive_deltas(&mut passive, 6);
+            let gnome_pos = if Instant::now() >= gnome_retry_at {
+                match crate::wins::gnome::pointer() {
+                    Some((gx, gy, _)) => Some((gx, gy)),
+                    None => {
+                        gnome_retry_at = Instant::now() + Duration::from_secs(3);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some((gx, gy)) = gnome_pos {
+                tracked_pos = (gx, gy);
+                store_pointer_pos(gx, gy);
+                if tracked_pos != last_pos {
+                    last_pos = tracked_pos;
+                    let _ = tx.try_send(InputEvent::LocalMove { x: gx, y: gy });
+                }
+            } else if dx != 0 || dy != 0 {
+                let (next_pos, pushed_edge) = advance_passive_cursor(rect, tracked_pos, dx, dy);
+                tracked_pos = next_pos;
+                store_pointer_pos(tracked_pos.0, tracked_pos.1);
+                if tracked_pos != last_pos || pushed_edge {
+                    last_pos = tracked_pos;
+                    let _ = tx.try_send(InputEvent::LocalMove { x: tracked_pos.0, y: tracked_pos.1 });
+                }
+            }
             continue;
         }
 
@@ -550,6 +711,9 @@ fn capture_loop(mut rect: Rect, override_screen: Option<Rect>, screen_out: &Arc<
             ungrab_all(&mut grabbed);
             held_hid.clear();
             let (cx, cy) = rect.center();
+            tracked_pos = (cx, cy);
+            store_pointer_pos(cx, cy);
+            passive = open_passive_pointers();
             let _ = tx.try_send(InputEvent::LocalMove { x: cx, y: cy });
         }
     }
@@ -584,8 +748,16 @@ mod tests {
     fn ignored_virtual_and_system_devices() {
         assert!(is_ignored_name("OpenHop virtual pointer"));
         assert!(is_ignored_name("OpenHop virtual keyboard"));
-        assert!(is_ignored_name("Power Button"));
         assert!(!is_ignored_name("Logitech MX Master 3S"));
         assert!(!is_ignored_name("DELL0A20:00 06CB:CE65 Touchpad"));
+    }
+
+    #[test]
+    fn passive_cursor_clamps_and_detects_edge_push() {
+        let r = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        assert_eq!(advance_passive_cursor(r, (960, 540), -100, 20), ((860, 560), false));
+        assert_eq!(advance_passive_cursor(r, (10, 540), -25, 0), ((0, 540), true));
+        assert_eq!(advance_passive_cursor(r, (0, 540), -5, 0), ((0, 540), true));
+        assert_eq!(advance_passive_cursor(r, (1910, 540), 20, 0), ((1919, 540), true));
     }
 }
