@@ -50,12 +50,8 @@ impl Placed {
     }
 }
 
-/// How long the pointer rests against a screen edge before hopping (so it
-/// doesn't hop by accident), and corners that never hop.
-const EDGE_DWELL: Duration = Duration::from_millis(70);
+/// Corners that never hop (fraction of screen edge).
 const CORNER: f64 = 0.03;
-/// Pushing this far past another computer's screen edge hops on.
-const EDGE_PUSH: i32 = 20;
 
 /// Keyboard shortcuts OpenHop handles itself (even while the keyboard is in
 /// use on another screen): Ctrl+Alt+Shift+arrows jump to the next screen that
@@ -93,6 +89,102 @@ pub struct PeerStatus {
     pub os: Os,
     pub addr: String,
     pub screen: Rect,
+    /// Measured round-trip latency in milliseconds (from periodic Ping/Pong).
+    pub rtt_ms: Option<u32>,
+    /// "direct" (cable / link-local) or "network" (router / Wi-Fi).
+    pub link: String,
+}
+
+/// Live health and input-sharing diagnostics surfaced in the UI.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Diagnostics {
+    pub capture_alive: bool,
+    pub pinned: bool,
+    pub game_guard: bool,
+    pub fullscreen_active: bool,
+    /// Why the most recent edge crossing didn't hop (expires after a few seconds).
+    pub blocked_reason: Option<String>,
+    /// Best/current peer RTT latency in milliseconds.
+    pub rtt_ms: Option<u32>,
+    /// "direct", "network", or "" when idle.
+    pub link: String,
+}
+
+/// Live-updatable pointer, scroll, edge, and DDC/CI tuning settings.
+#[derive(Debug, Clone)]
+pub struct Tune {
+    pub pointer_speed: f32,
+    pub peer_speeds: std::collections::BTreeMap<String, f32>,
+    pub invert_scroll: bool,
+    pub edge_dwell_ms: u64,
+    pub edge_push: i32,
+    pub game_guard: bool,
+    pub ddc_inputs: std::collections::BTreeMap<String, u8>,
+}
+
+impl Tune {
+    pub fn from_config(cfg: &Config) -> Tune {
+        Tune {
+            pointer_speed: if cfg.pointer_speed.is_finite() { cfg.pointer_speed.clamp(0.3, 3.0) } else { 1.0 },
+            peer_speeds: cfg.peer_speeds.clone(),
+            invert_scroll: cfg.invert_scroll,
+            edge_dwell_ms: cfg.edge_dwell_ms.min(500),
+            edge_push: cfg.edge_push.clamp(1, 200),
+            game_guard: cfg.game_guard,
+            ddc_inputs: cfg.ddc_inputs.clone(),
+        }
+    }
+
+    fn speed_for(&self, name: &str) -> f32 {
+        self.peer_speeds.get(name).copied().filter(|v| v.is_finite()).unwrap_or(self.pointer_speed).clamp(0.3, 3.0)
+    }
+
+    fn edge_dwell(&self) -> Duration {
+        Duration::from_millis(self.edge_dwell_ms)
+    }
+}
+
+/// Accumulates fractional motion so non-1.0 pointer speed multipliers stay
+/// silky-smooth with no sub-pixel loss.
+#[derive(Default)]
+struct DeltaScale {
+    rx: f32,
+    ry: f32,
+}
+
+impl DeltaScale {
+    fn scale(&mut self, dx: i32, dy: i32, factor: f32) -> (i32, i32) {
+        if (factor - 1.0).abs() < 0.005 {
+            self.rx = 0.0;
+            self.ry = 0.0;
+            return (dx, dy);
+        }
+        let f = factor.clamp(0.3, 3.0);
+        let nx = dx as f32 * f + self.rx;
+        let ny = dy as f32 * f + self.ry;
+        let ix = nx.trunc() as i32;
+        let iy = ny.trunc() as i32;
+        self.rx = nx - ix as f32;
+        self.ry = ny - iy as f32;
+        (ix, iy)
+    }
+
+    fn clear(&mut self) {
+        self.rx = 0.0;
+        self.ry = 0.0;
+    }
+}
+
+fn adjust_wheel(invert: bool, from_os: Os, to_os: Os, dx: i32, dy: i32) -> (i32, i32) {
+    if invert && ((from_os == Os::MacOs) != (to_os == Os::MacOs)) {
+        (-dx, -dy)
+    } else {
+        (dx, dy)
+    }
+}
+
+fn link_label(addr: SocketAddr) -> String {
+    if crate::discovery::is_link_local(addr.ip()) { "direct".into() } else { "network".into() }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +227,8 @@ pub struct Status {
     /// Client: the computer the others connect through (it keeps the
     /// arrangement and the pairing code).
     pub hub: Option<String>,
+    /// Live health, latency, and edge-blocking diagnostics.
+    pub diagnostics: Diagnostics,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,6 +297,8 @@ enum Control {
     Pin,
     /// Force-reset mouse/keyboard capture, grabs, and cursor visibility.
     ResetInput,
+    /// Apply updated pointer speed, scroll, edge, and DDC settings live.
+    UpdateTune(Tune),
     /// Send files to a computer ("*" = everyone).
     SendFiles {
         to: String,
@@ -304,6 +400,7 @@ impl Engine {
             windows: vec![],
             quiet_from: vec![],
             hub: None,
+            diagnostics: Diagnostics::default(),
         }));
         // The server binds first so discovery can announce the port it really got.
         let listeners = match cfg.role {
@@ -442,6 +539,12 @@ impl Engine {
     /// without restarting the app.
     pub fn reset_input(&self) {
         let _ = self.ctl.send(Control::ResetInput);
+    }
+
+    /// Apply pointer speed, scroll, edge resistance, game guard, and DDC/CI
+    /// tuning live without restarting sharing.
+    pub fn update_tune(&self, tune: Tune) {
+        let _ = self.ctl.send(Control::UpdateTune(tune));
     }
 
     /// Send files to computer `to` ("*" = every computer).
@@ -1007,6 +1110,8 @@ struct Peer {
     screen: Rect,
     addr: SocketAddr,
     link: Link,
+    ping_sent: Option<Instant>,
+    rtt_ms: Option<u32>,
 }
 
 /// A file drag carried from one screen to another.
@@ -1073,6 +1178,10 @@ struct Server {
     last_local: (i32, i32),
     /// Arranging the screens by moving the mouse toward each of these in turn.
     learning: Vec<String>,
+    /// Live pointer speed, scroll, edge resistance, game guard, and DDC tuning.
+    tune: Tune,
+    delta_scale: DeltaScale,
+    blocked_reason: Option<(String, Instant)>,
 }
 
 impl Server {
@@ -1132,11 +1241,9 @@ impl Server {
                 );
             }
         }
-        #[cfg(target_os = "linux")]
-        let can_capture = !platform::linux_is_wayland() || std::env::var_os("DISPLAY").is_some();
-        #[cfg(not(target_os = "linux"))]
         let can_capture = true;
         let initial_screen = capture.screen();
+        let tune = Tune::from_config(&ctx.cfg);
         let (ctx_screen, linux_backend) = (ctx.cfg.screen, ctx.cfg.linux_backend.clone());
         let mut s = Server {
             common: Common::new(ctx.clone(), clip_set),
@@ -1171,6 +1278,9 @@ impl Server {
             push: 0,
             last_local: (0, 0),
             learning: vec![],
+            tune,
+            delta_scale: DeltaScale::default(),
+            blocked_reason: None,
         };
         s.update_status();
         s.ctx.hub.set_screen(initial_screen);
@@ -1213,6 +1323,11 @@ impl Server {
                     Ok(Control::ResetInput) => {
                         s.reset_input(&hub_cap, &mut input_rx);
                     }
+                    Ok(Control::UpdateTune(t)) => {
+                        s.tune = t;
+                        s.delta_scale.clear();
+                        s.update_status();
+                    }
                     Ok(Control::SendFiles { to, paths }) => {
                         if let Some(m) = s.common.send_files(&to, &paths) {
                             s.route_send(m, None);
@@ -1236,6 +1351,10 @@ impl Server {
                     Ok(Control::Stop) | Err(_) => break,
                 },
                 recv(pinger) -> _ => {
+                    let now = Instant::now();
+                    for p in s.peers.values_mut() {
+                        p.ping_sent = Some(now);
+                    }
                     s.broadcast(&Msg::Ping, None);
                     // Detect monitor hotplug / resolution changes on the server too.
                     let now_screen = s.capture.screen();
@@ -1348,9 +1467,32 @@ impl Server {
         self.ctx.cfg.name.clone()
     }
 
+    fn note_blocked(&mut self, reason: impl Into<String>) {
+        self.blocked_reason = Some((reason.into(), Instant::now()));
+    }
+
+    fn maybe_ddc(&self, computer_name: &str) {
+        if let Some(&code) = self.tune.ddc_inputs.get(computer_name) {
+            if code != 0 {
+                crate::extras::ddc::switch_input(code);
+            }
+        }
+    }
+
     fn update_status(&self) {
         let mut st = self.ctx.status.lock();
-        st.peers = self.peers.values().map(|p| PeerStatus { name: p.name.clone(), os: p.os, addr: p.addr.ip().to_string(), screen: p.screen }).collect();
+        st.peers = self
+            .peers
+            .values()
+            .map(|p| PeerStatus {
+                name: p.name.clone(),
+                os: p.os,
+                addr: p.addr.ip().to_string(),
+                screen: p.screen,
+                rtt_ms: p.rtt_ms,
+                link: link_label(p.addr),
+            })
+            .collect();
         st.peers.sort_by(|a, b| a.name.cmp(&b.name));
         st.active = self.active.and_then(|(id, _, _)| self.peers.get(&id)).map(|p| p.name.clone()).unwrap_or_default();
         let here = (self.driver.is_none() && self.active.is_none()) || matches!(self.active, Some((THIS, _, _)));
@@ -1359,6 +1501,21 @@ impl Server {
         st.paired = paired_list(&self.ctx.cfg.trusted);
         st.layout = self.ctx.cfg.layout.clone();
         st.wakeable = if self.ctx.cfg.wake_on_lan { self.ctx.cfg.macs.keys().cloned().collect() } else { vec![] };
+        st.diagnostics = Diagnostics {
+            capture_alive: self.capture.is_alive(),
+            pinned: self.pinned,
+            game_guard: self.tune.game_guard,
+            fullscreen_active: self.ctx.hub.fullscreen(""),
+            blocked_reason: self.blocked_reason.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(4)).map(|(r, _)| r.clone()),
+            rtt_ms: self.peers.values().filter_map(|p| p.rtt_ms).min(),
+            link: if self.peers.values().any(|p| crate::discovery::is_link_local(p.addr.ip())) {
+                "direct".into()
+            } else if !self.peers.is_empty() {
+                "network".into()
+            } else {
+                String::new()
+            },
+        };
         st.message = if self.peers.is_empty() {
             format!("Waiting for other computers… (port {})", st.port)
         } else {
@@ -1532,7 +1689,7 @@ impl Server {
                         send_bulk_async(link.clone(), init_msgs);
                     }
                 }
-                self.peers.insert(id, Peer { name, device, os, screen, addr, link });
+                self.peers.insert(id, Peer { name, device, os, screen, addr, link, ping_sent: None, rtt_ms: None });
                 self.send_group(true);
                 self.update_status();
             }
@@ -1590,6 +1747,13 @@ impl Server {
                 }
             }
             Msg::Ping => self.send(id, Msg::Pong),
+            Msg::Pong => {
+                if let Some(p) = self.peers.get_mut(&id) {
+                    if let Some(sent) = p.ping_sent.take() {
+                        p.rtt_ms = Some(sent.elapsed().as_millis().min(9999) as u32);
+                    }
+                }
+            }
             Msg::EdgeHit { side, frac } => self.on_edge_hit(id, side, frac),
             Msg::DriveStop { .. } => {
                 // The driving client failed to grab or lost its OS grab: roll back cleanly.
@@ -1716,17 +1880,33 @@ impl Server {
                     return;
                 }
                 // Corners never hop; a full-screen game or video keeps the
-                // pointer; and the pointer rests a moment against the edge.
-                if self.pinned || !(CORNER..=1.0 - CORNER).contains(&frac) || self.ctx.hub.fullscreen("") {
+                // pointer (when Game Guard is enabled); and the pointer rests a
+                // moment against the edge.
+                if self.pinned {
+                    self.note_blocked("Pointer is pinned (Ctrl+Alt+Shift+Space to unpin)");
                     self.edge_wait = None;
                     return;
                 }
-                match self.edge_wait {
-                    Some((s, t)) if s == side && t.elapsed() >= EDGE_DWELL => self.edge_wait = None,
-                    Some((s, _)) if s == side => return,
-                    _ => {
-                        self.edge_wait = Some((side, Instant::now()));
-                        return;
+                if !(CORNER..=1.0 - CORNER).contains(&frac) {
+                    self.edge_wait = None;
+                    return;
+                }
+                if self.tune.game_guard && self.ctx.hub.fullscreen("") {
+                    self.note_blocked("Blocked by Fullscreen Game Guard");
+                    self.edge_wait = None;
+                    return;
+                }
+                let dwell = self.tune.edge_dwell();
+                if dwell.is_zero() {
+                    self.edge_wait = None;
+                } else {
+                    match self.edge_wait {
+                        Some((s, t)) if s == side && t.elapsed() >= dwell => self.edge_wait = None,
+                        Some((s, _)) if s == side => return,
+                        _ => {
+                            self.edge_wait = Some((side, Instant::now()));
+                            return;
+                        }
                     }
                 }
                 if !self.learning.is_empty() {
@@ -1756,6 +1936,10 @@ impl Server {
             (InputEvent::Delta { dx, dy }, Some((id, x, y))) => {
                 let Some(p) = self.peers.get(&id) else { return };
                 let (w, h, pname) = (p.screen.w, p.screen.h, p.name.clone());
+                let (dx, dy) = self.delta_scale.scale(dx, dy, self.tune.speed_for(&pname));
+                if dx == 0 && dy == 0 {
+                    return;
+                }
                 let mons = self.ctx.hub.status_of(&pname).map(|s| s.monitors).unwrap_or_default();
                 match apply_delta_mon(w, h, &mons, x, y, dx, dy) {
                     Ok((nx, ny)) => {
@@ -1771,7 +1955,13 @@ impl Server {
                             Side::Top | Side::Bottom => dy.abs(),
                         };
                         self.push += over;
-                        let blocked = self.pinned || !(CORNER..=1.0 - CORNER).contains(&frac) || self.ctx.hub.fullscreen(&pname) || self.push < EDGE_PUSH;
+                        let full = self.tune.game_guard && self.ctx.hub.fullscreen(&pname);
+                        if self.pinned {
+                            self.note_blocked("Pointer is pinned (Ctrl+Alt+Shift+Space to unpin)");
+                        } else if full {
+                            self.note_blocked(format!("Blocked by Fullscreen Game Guard on {pname}"));
+                        }
+                        let blocked = self.pinned || !(CORNER..=1.0 - CORNER).contains(&frac) || full || self.push < self.tune.edge_push;
                         if !blocked {
                             self.push = 0;
                         }
@@ -1820,7 +2010,11 @@ impl Server {
                 }
                 self.send(id, Msg::Button { button, down });
             }
-            (InputEvent::Wheel { dx, dy }, Some((id, _, _))) => self.send(id, Msg::Wheel { dx, dy }),
+            (InputEvent::Wheel { dx, dy }, Some((id, _, _))) => {
+                let to_os = self.peers.get(&id).map(|p| p.os).unwrap_or(Os::Other);
+                let (dx, dy) = adjust_wheel(self.tune.invert_scroll, Os::current(), to_os, dx, dy);
+                self.send(id, Msg::Wheel { dx, dy });
+            }
             (InputEvent::Key { key, down }, Some((id, _, _))) => {
                 if down {
                     if let Some(h) = hotkey(&self.raw_keys, key) {
@@ -1920,12 +2114,14 @@ impl Server {
                 self.send(old, Msg::Leave);
             }
         }
-        let Some(p) = self.peers.get(&id) else { return };
-        let (x, y) = entry_point(p.screen.w, p.screen.h, exit_side, frac, 1);
-        log::debug!("cursor -> {} at ({x},{y})", p.name);
+        let Some((w, h, pname)) = self.peers.get(&id).map(|p| (p.screen.w, p.screen.h, p.name.clone())) else { return };
+        let (x, y) = entry_point(w, h, exit_side, frac, 1);
+        log::debug!("cursor -> {pname} at ({x},{y})");
         self.entered_at = Instant::now();
+        self.delta_scale.clear();
         self.active = Some((id, x, y));
         self.send(id, Msg::Enter { x, y });
+        self.maybe_ddc(&pname);
         self.update_status();
     }
 
@@ -1941,7 +2137,10 @@ impl Server {
         let (x, y) = entry_point(r.w, r.h, exit_side, frac, 3);
         log::debug!("cursor -> local at ({x},{y})");
         self.released_at = Instant::now();
+        self.delta_scale.clear();
         self.capture.release(r.x + x, r.y + y);
+        let me = self.me();
+        self.maybe_ddc(&me);
         if let Some(req) = self.common.arrived() {
             if let Msg::FileRequest { origin, .. } = &req {
                 let origin = origin.clone();
@@ -2008,7 +2207,7 @@ impl Server {
     /// rested long enough.
     fn check_edge_wait(&mut self) {
         let Some((side, t)) = self.edge_wait else { return };
-        if t.elapsed() < EDGE_DWELL || self.active.is_some() || self.driver.is_some() {
+        if t.elapsed() < self.tune.edge_dwell() || self.active.is_some() || self.driver.is_some() {
             return;
         }
         match platform::cursor_pos() {
@@ -2341,16 +2540,20 @@ impl Server {
         let from_os = self.peers.get(&c).map(|p| p.os).unwrap_or(Os::Other);
         match ev {
             DriveEv::Delta { dx, dy } => {
-                let (w, h, name, mons) = if a == THIS {
+                let (w, h, name, target_label, mons) = if a == THIS {
                     let r = self.capture.screen();
                     let mons = platform::monitors().into_iter().map(|m| Rect { x: m.x - r.x, y: m.y - r.y, w: m.w, h: m.h }).collect();
-                    (r.w, r.h, SERVER.to_string(), mons)
+                    (r.w, r.h, SERVER.to_string(), self.me(), mons)
                 } else {
                     match self.peers.get(&a) {
-                        Some(p) => (p.screen.w, p.screen.h, p.name.clone(), self.ctx.hub.status_of(&p.name).map(|s| s.monitors).unwrap_or_default()),
+                        Some(p) => (p.screen.w, p.screen.h, p.name.clone(), p.name.clone(), self.ctx.hub.status_of(&p.name).map(|s| s.monitors).unwrap_or_default()),
                         None => return,
                     }
                 };
+                let (dx, dy) = self.delta_scale.scale(dx, dy, self.tune.speed_for(&target_label));
+                if dx == 0 && dy == 0 {
+                    return;
+                }
                 match apply_delta_mon(w, h, &mons, x, y, dx, dy) {
                     Ok((nx, ny)) => {
                         self.push = 0;
@@ -2366,8 +2569,8 @@ impl Server {
                             Side::Left | Side::Right => dx.abs(),
                             Side::Top | Side::Bottom => dy.abs(),
                         };
-                        let full = if a == THIS { self.ctx.hub.fullscreen("") } else { self.ctx.hub.fullscreen(&name) };
-                        let blocked = self.pinned || !(CORNER..=1.0 - CORNER).contains(&frac) || full || self.push < EDGE_PUSH;
+                        let full = self.tune.game_guard && if a == THIS { self.ctx.hub.fullscreen("") } else { self.ctx.hub.fullscreen(&name) };
+                        let blocked = self.pinned || !(CORNER..=1.0 - CORNER).contains(&frac) || full || self.push < self.tune.edge_push;
                         if !blocked {
                             self.push = 0;
                         }
@@ -2403,6 +2606,8 @@ impl Server {
                 }
             }
             DriveEv::Wheel { dx, dy } => {
+                let to_os = if a == THIS { Os::current() } else { self.peers.get(&a).map(|p| p.os).unwrap_or(Os::Other) };
+                let (dx, dy) = adjust_wheel(self.tune.invert_scroll, from_os, to_os, dx, dy);
                 if a == THIS {
                     if let Some(inj) = self.local_inj.as_mut() {
                         let _ = inj.wheel(dx, dy);
@@ -2851,6 +3056,11 @@ struct Client {
     /// When this computer's own mouse last reported the edge / its position.
     edge_sent: Instant,
     pos_sent: Instant,
+    tune: Tune,
+    ping_sent: Option<Instant>,
+    rtt_ms: Option<u32>,
+    server_link: String,
+    blocked_reason: Option<(String, Instant)>,
 }
 
 /// Where and how the client connects.
@@ -2899,11 +3109,9 @@ impl Client {
             );
         }
         // This computer's keyboard and mouse can drive the others too
-        // (not on Wayland, which doesn't allow capturing them).
-        #[cfg(target_os = "linux")]
-        let can_capture = !platform::linux_is_wayland();
-        #[cfg(not(target_os = "linux"))]
+        // (including Linux Wayland via evdev when /dev/input/event* is readable).
         let can_capture = true;
+        let tune = Tune::from_config(&ctx.cfg);
         let mut c = Client {
             common: Common::new(ctx.clone(), clip_set),
             ctx,
@@ -2927,8 +3135,13 @@ impl Client {
             last_local: (0, 0),
             edge_sent: Instant::now(),
             pos_sent: Instant::now(),
+            tune,
+            ping_sent: None,
+            rtt_ms: None,
+            server_link: String::new(),
+            blocked_reason: None,
         };
-        match if can_capture { shared_capture(c.ctx.cfg.screen) } else { Err(anyhow!("Wayland")) } {
+        match shared_capture(c.ctx.cfg.screen) {
             Ok((cap, rx)) => {
                 c.capture = Some(cap);
                 c.cap_rx = rx;
@@ -2960,6 +3173,10 @@ impl Client {
                         let screen = c.injector.screen();
                         c.reset_input(screen, None);
                     }
+                    Ok(Control::UpdateTune(t)) => {
+                        c.tune = t;
+                        c.update_diagnostics();
+                    }
                     _ => {}
                 }
                 continue;
@@ -2990,11 +3207,15 @@ impl Client {
                     c.here = false;
                     c.driving = false;
                     c.edge_wait = None;
+                    c.rtt_ms = None;
+                    c.ping_sent = None;
+                    c.server_link.clear();
                     {
                         let mut st = c.ctx.status.lock();
                         st.peers.clear();
                         st.active.clear();
                     }
+                    c.update_diagnostics();
                     match ctl_rx.recv_timeout(Duration::from_secs(2)) {
                         Ok(Control::Stop) => break,
                         Ok(Control::Pair { device, code }) => pending_pair = Some((PairWith::Device(device), code)),
@@ -3003,6 +3224,10 @@ impl Client {
                         Ok(Control::ResetInput) => {
                             let screen = c.injector.screen();
                             c.reset_input(screen, None);
+                        }
+                        Ok(Control::UpdateTune(t)) => {
+                            c.tune = t;
+                            c.update_diagnostics();
                         }
                         _ => {}
                     }
@@ -3132,12 +3357,23 @@ impl Client {
         rx.set_timeout(Some(PEER_TIMEOUT))?;
         log::info!("connected to {server_name} ({}) at {addr}", server_os.label());
         self.ctx.set_error(None);
+        self.server_link = link_label(addr);
+        self.rtt_ms = None;
+        self.ping_sent = None;
         {
             let mut st = self.ctx.status.lock();
             st.message = format!("Connected to {label}");
             st.pairing_with = None;
-            st.peers = vec![PeerStatus { name: server_name.clone(), os: server_os, addr: addr.ip().to_string(), screen: Rect { x: 0, y: 0, w: 0, h: 0 } }];
+            st.peers = vec![PeerStatus {
+                name: server_name.clone(),
+                os: server_os,
+                addr: addr.ip().to_string(),
+                screen: Rect { x: 0, y: 0, w: 0, h: 0 },
+                rtt_ms: None,
+                link: self.server_link.clone(),
+            }];
         }
+        self.update_diagnostics();
 
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<ClientEvent>();
         let link = {
@@ -3246,6 +3482,10 @@ impl Client {
                     Ok(Control::ResetInput) => {
                         self.reset_input(screen, Some(&link));
                     }
+                    Ok(Control::UpdateTune(t)) => {
+                        self.tune = t;
+                        self.update_diagnostics();
+                    }
                     Ok(Control::SetLayout(l)) => {
                         // The arrangement is kept by the hub: change it there.
                         self.ctx.status.lock().layout = l.clone();
@@ -3305,7 +3545,7 @@ impl Client {
                     }
                     // Resting against the edge long enough: hop.
                     if let Some((side, t)) = self.edge_wait {
-                        if t.elapsed() >= EDGE_DWELL && !self.driving {
+                        if t.elapsed() >= self.tune.edge_dwell() && !self.driving {
                             match platform::cursor_pos() {
                                 Some((x, y)) if touching_edge_mon(&screen, &platform::monitors(), x, y) == Some(side) => {
                                     self.edge_wait = None;
@@ -3324,9 +3564,12 @@ impl Client {
                         self.ctx.status.lock().screen = Some(now);
                         link.send(Msg::Screen(now));
                     }
+                    self.ping_sent = Some(Instant::now());
+                    link.send(Msg::Ping);
                     if self.can_capture && self.capture.as_ref().map(|c| !c.is_alive()).unwrap_or(true) {
                         self.recover_capture();
                     }
+                    self.update_diagnostics();
                 },
             }
         };
@@ -3368,6 +3611,11 @@ impl Client {
                 }
                 self.pos = (screen.x + x, screen.y + y);
                 self.placed.add(self.pos);
+                if let Some(&code) = self.tune.ddc_inputs.get(&self.ctx.cfg.name) {
+                    if code != 0 {
+                        crate::extras::ddc::switch_input(code);
+                    }
+                }
                 self.injector.move_to(screen.x + x, screen.y + y)
             }
             Msg::Move { x, y } => {
@@ -3459,6 +3707,17 @@ impl Client {
             }
             Msg::Ping => {
                 link.send(Msg::Pong);
+                Ok(())
+            }
+            Msg::Pong => {
+                if let Some(sent) = self.ping_sent.take() {
+                    self.rtt_ms = Some(sent.elapsed().as_millis().min(9999) as u32);
+                    let mut st = self.ctx.status.lock();
+                    if let Some(p) = st.peers.first_mut() {
+                        p.rtt_ms = self.rtt_ms;
+                    }
+                    st.diagnostics.rtt_ms = self.rtt_ms;
+                }
                 Ok(())
             }
             Msg::Clip { origin, data } => {
@@ -3601,11 +3860,24 @@ impl Client {
                         let frac = edge_fraction(&screen, side, x, y);
                         // Not from corners, a pinned pointer or a full-screen game;
                         // after resting a moment against the edge.
-                        if self.pinned || !(CORNER..=1.0 - CORNER).contains(&frac) || self.ctx.hub.fullscreen("") {
+                        let dwell = self.tune.edge_dwell();
+                        if self.pinned {
+                            self.blocked_reason = Some(("Pointer is pinned (Ctrl+Alt+Shift+Space to unpin)".into(), Instant::now()));
                             self.edge_wait = None;
+                        } else if !(CORNER..=1.0 - CORNER).contains(&frac) {
+                            self.edge_wait = None;
+                        } else if self.tune.game_guard && self.ctx.hub.fullscreen("") {
+                            self.blocked_reason = Some(("Blocked by Fullscreen Game Guard".into(), Instant::now()));
+                            self.edge_wait = None;
+                        } else if dwell.is_zero() {
+                            if self.edge_sent.elapsed() > Duration::from_millis(250) {
+                                self.edge_sent = Instant::now();
+                                self.edge_wait = None;
+                                link.send(Msg::EdgeHit { side, frac });
+                            }
                         } else if self.edge_wait.map(|(s, _)| s != side).unwrap_or(true) {
                             self.edge_wait = Some((side, Instant::now()));
-                        } else if self.edge_wait.map(|(_, t)| t.elapsed() >= EDGE_DWELL).unwrap_or(false)
+                        } else if self.edge_wait.map(|(_, t)| t.elapsed() >= dwell).unwrap_or(false)
                             && self.edge_sent.elapsed() > Duration::from_millis(250)
                         {
                             self.edge_sent = Instant::now();
@@ -3688,6 +3960,19 @@ impl Client {
             self.recover_capture();
         }
         self.ctx.hub.notice_everywhere("Mouse & keyboard reset", "Pointer control has been reset.", "info");
+    }
+
+    fn update_diagnostics(&self) {
+        let mut st = self.ctx.status.lock();
+        st.diagnostics = Diagnostics {
+            capture_alive: self.capture.as_ref().map(|c| c.is_alive()).unwrap_or(false),
+            pinned: self.pinned,
+            game_guard: self.tune.game_guard,
+            fullscreen_active: self.ctx.hub.fullscreen(""),
+            blocked_reason: self.blocked_reason.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(4)).map(|(r, _)| r.clone()),
+            rtt_ms: self.rtt_ms,
+            link: self.server_link.clone(),
+        };
     }
 
     fn release_all(&mut self) {
@@ -3786,5 +4071,25 @@ mod tests {
         assert!(matches!(hotkey(&mods, 0x15), Some(Hotkey::Reset)));
         assert!(matches!(hotkey(&mods, 0x4F), Some(Hotkey::Jump(Side::Right))));
         assert!(hotkey(&HashSet::new(), 0x2C).is_none());
+    }
+
+    #[test]
+    fn delta_scale_preserves_fractional_motion() {
+        let mut s = DeltaScale::default();
+        let mut total_x = 0;
+        for _ in 0..10 {
+            let (dx, dy) = s.scale(1, 0, 0.5);
+            total_x += dx;
+            assert_eq!(dy, 0);
+        }
+        assert_eq!(total_x, 5);
+        assert_eq!(s.scale(4, -2, 1.5), (6, -3));
+    }
+
+    #[test]
+    fn wheel_inverts_only_between_mac_and_pc() {
+        assert_eq!(adjust_wheel(true, Os::MacOs, Os::Linux, 120, -120), (-120, 120));
+        assert_eq!(adjust_wheel(true, Os::Linux, Os::Windows, 120, -120), (120, -120));
+        assert_eq!(adjust_wheel(false, Os::MacOs, Os::Windows, 120, -120), (120, -120));
     }
 }

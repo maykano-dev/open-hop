@@ -107,10 +107,47 @@ pub struct Config {
     /// Where (empty: "OpenHop Shared" in the home folder).
     #[serde(default)]
     pub shared_folder: Option<String>,
+    /// Global pointer speed multiplier when driving other screens (0.3–3.0).
+    #[serde(default = "default_speed")]
+    pub pointer_speed: f32,
+    /// Optional per-computer pointer speed multiplier overrides.
+    #[serde(default)]
+    pub peer_speeds: std::collections::BTreeMap<String, f32>,
+    /// Invert scroll direction when moving between macOS and Windows/Linux.
+    #[serde(default)]
+    pub invert_scroll: bool,
+    /// Milliseconds the pointer rests at a screen edge before hopping (0–500).
+    #[serde(default = "default_edge_dwell_ms")]
+    pub edge_dwell_ms: u64,
+    /// Pixels to push past a remote screen edge before hopping (1–200).
+    #[serde(default = "default_edge_push")]
+    pub edge_push: i32,
+    /// Keep the pointer on its screen while a full-screen game or video is active.
+    #[serde(default = "yes")]
+    pub game_guard: bool,
+    /// Saved desk profiles: profile name -> screen layout.
+    #[serde(default)]
+    pub profiles: std::collections::BTreeMap<String, Layout>,
+    /// Optional DDC/CI monitor input source (VCP 0x60 value) per computer name
+    /// (e.g. 15 = DisplayPort-1, 16 = DisplayPort-2, 17 = HDMI-1, 18 = HDMI-2, 27 = USB-C).
+    #[serde(default)]
+    pub ddc_inputs: std::collections::BTreeMap<String, u8>,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn default_speed() -> f32 {
+    1.0
+}
+
+fn default_edge_dwell_ms() -> u64 {
+    70
+}
+
+fn default_edge_push() -> i32 {
+    20
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +216,14 @@ impl Default for Config {
             airdrop_always: true,
             shared_folder_on: true,
             shared_folder: None,
+            pointer_speed: 1.0,
+            peer_speeds: Default::default(),
+            invert_scroll: false,
+            edge_dwell_ms: 70,
+            edge_push: 20,
+            game_guard: true,
+            profiles: Default::default(),
+            ddc_inputs: Default::default(),
         }
     }
 }
@@ -240,6 +285,9 @@ impl Config {
         self.stream_quality = "high".into();
         self.window_drag = true;
         self.open_at_login = true;
+        self.pointer_speed = if self.pointer_speed.is_finite() { self.pointer_speed.clamp(0.3, 3.0) } else { 1.0 };
+        self.edge_dwell_ms = self.edge_dwell_ms.min(500);
+        self.edge_push = self.edge_push.clamp(1, 200);
     }
 
     pub fn save(&self, path: &PathBuf) -> Result<()> {

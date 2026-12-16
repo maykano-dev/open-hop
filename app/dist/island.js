@@ -558,8 +558,9 @@ function render() {
   const where = s.active || s.me;
   $("dot").classList.toggle("off", !s.running);
   $("restName").textContent = s.running ? (where === s.me ? "This computer" : where) : "OpenHop is off";
-  $("restSub").textContent = "";
+  $("restSub").textContent = s.running && s.pinned ? "· Pinned" : "";
   const hints = [];
+  if (s.pinned) hints.push(`<span class="hint-pin" title="Pointer pinned to this screen (Ctrl+Alt+Shift+Space to unpin)">${ICON.pinned}</span>`);
   if (s.focus) hints.push(`<span class="hint-focus" title="Focus is on">${ICON.moon}</span>`);
   if ((s.computers || []).some((c) => c.status.battery && !c.status.battery[1] && c.status.battery[0] <= 20)) hints.push(`<span class="hint-batt" title="A computer is running low">${ICON.battery}</span>`);
   const tr = (s.transfers || [])[0];
@@ -861,6 +862,10 @@ function renderClips() {
   });
 }
 $("clipQuery").addEventListener("input", () => { sel = 0; renderClips(); setMode("open"); });
+$("clipClear").addEventListener("click", (e) => {
+  e.stopPropagation();
+  invoke("clip_clear").then(refreshTools).catch(() => {});
+});
 $("clipQuery").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); moveSel($("clipList"), e.key === "ArrowDown" ? 1 : -1); }
   else if (e.key === "Enter") { const c = clipMatches()[sel]; if (c) useClip(c, $("clipList").querySelectorAll(".row")[sel]); }

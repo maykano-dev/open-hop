@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.2.0
+
+### New
+- **Native Linux Wayland server capture:** Linux Wayland computers can now share their own mouse, touchpad (including 2-finger scrolling), and keyboard with other computers via `evdev` + `EVIOCGRAB` and GNOME Shell pointer tracking (with automatic `udev` input rules and built-in `Ctrl+Alt+Shift+R` failsafe).
+- **Password-manager-aware clipboard privacy (Windows, macOS & Linux):** Automatically detects concealed/transient clipboard formats (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, `org.nspasteboard.ConcealedType`, `x-kde-passwordManagerHint`, `application/x-keepassxc-secret`, etc.) so copied passwords from 1Password, Bitwarden, KeePassXC, and Apple Passwords are never synced across computers or stored in clipboard history.
+- **Native DDC/CI monitor input switching:** Optionally switch a shared monitor's input source (MCCS VCP `0x60` — HDMI, DisplayPort, USB-C, DVI, VGA) automatically when your pointer hops onto a computer (Windows `dxva2.dll`, Linux `ddcutil`, macOS `m1ddc`/`ddcctl`), with a **Test** button in Settings.
+- **Pointer & Edge Tuning (applies live):**
+  - Global pointer speed (`0.25×`–`3.00×`) plus per-computer speed overrides with sub-pixel fractional accumulation.
+  - **Reverse Scroll (Mac ↔ PC)** to match natural scrolling across macOS and Windows/Linux.
+  - **Edge Delay** (0–400 ms) and **Edge Resistance** (0–120 px) to prevent accidental hops when reaching for scrollbars or close buttons.
+  - Toggleable **Fullscreen Game Guard**.
+- **Desk Profiles:** Save, switch, and delete named screen arrangements right under Arrangement (e.g. "Home Desk", "Docked", "Travel").
+- **Live Diagnostics HUD:** Real-time input capture health, active/pinned screen indicator, blocked-hop reason (e.g. fullscreen guard, pointer pinned, edge delay), and live per-computer RTT latency (`ms`) + Cable/Wi-Fi link badge in Diagnostics and Your Computers cards.
+
+### Improved
+- **Island polish:** Added a **Clear** button in the Clipboard tab (clears unpinned history while keeping pinned items) and a subtle **Pinned** indicator in the resting Island pill when pointer pinning is active.
+- **Resilient installer & in-app updater:** Both `scripts/install.sh` and the in-app updater now avoid failing when `/tmp` is a tight or full `tmpfs` by falling back to `~/.cache`, and the in-app updater uses a 5-minute download timeout.
+
 ## v2.1.4
 
 ### Fixed

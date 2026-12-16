@@ -9,6 +9,8 @@ pub mod dnd;
 #[cfg(target_os = "linux")]
 mod linux_uinput;
 #[cfg(target_os = "linux")]
+mod linux_wayland;
+#[cfg(target_os = "linux")]
 mod linux_x11;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -185,6 +187,11 @@ fn monitors_now() -> Vec<Rect> {
 pub fn cursor_pos() -> Option<(i32, i32)> {
     #[cfg(target_os = "linux")]
     {
+        if linux_is_wayland() {
+            if let Some((x, y, _)) = crate::wins::gnome::pointer() {
+                return Some((x, y));
+            }
+        }
         use x11rb::protocol::xproto::ConnectionExt as _;
         return with_x11(|conn, root| {
             let p = conn.query_pointer(root).ok()?.reply().ok()?;
@@ -300,17 +307,16 @@ pub fn check_permissions(prompt: bool) -> Option<String> {
 pub fn start_capture(tx: Sender<InputEvent>, override_screen: Option<Rect>) -> Result<Arc<dyn Capture>> {
     #[cfg(target_os = "linux")]
     {
-        if linux_is_wayland() && std::env::var_os("DISPLAY").is_none() {
-            anyhow::bail!(
-                "This Linux computer is running Wayland without X11 support, so it can't share its \
-                 mouse and keyboard yet. Make it a client, or log in with an X11 (Xorg) session."
-            );
-        }
         if linux_is_wayland() {
-            log::warn!(
-                "Wayland session detected: capturing through XWayland only sees the cursor over X11 \
-                 windows. For reliable sharing use an Xorg session or make this computer a client."
-            );
+            match linux_wayland::WaylandCapture::start(tx.clone(), override_screen) {
+                Ok(cap) => return Ok(Arc::new(cap)),
+                Err(e) => {
+                    log::warn!("native Wayland capture unavailable ({e:#}); checking XWayland fallback");
+                    if std::env::var_os("DISPLAY").is_none() {
+                        return Err(e);
+                    }
+                }
+            }
         }
         return Ok(Arc::new(linux_x11::X11Capture::start(tx, override_screen)?));
     }
@@ -365,6 +371,20 @@ pub fn create_injector(override_screen: Option<Rect>, linux_backend: &str) -> Re
 #[cfg(target_os = "linux")]
 pub fn linux_is_wayland() -> bool {
     std::env::var("XDG_SESSION_TYPE").map(|s| s == "wayland").unwrap_or(false) || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// On Linux Wayland, whether native `/dev/input/event*` capture permissions
+/// are ready so this computer's own keyboard and mouse can hop to others.
+pub fn wayland_capture_ready() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_is_wayland() {
+            return true;
+        }
+        return linux_wayland::probe_readable_devices().0 > 0;
+    }
+    #[allow(unreachable_code)]
+    true
 }
 
 /// Accumulates fractional wheel movement into whole notches for platforms

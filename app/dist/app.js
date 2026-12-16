@@ -51,12 +51,36 @@ const PREF_ACCENTS = ["blue", "purple", "pink", "orange", "green", "graphite"];
 
 function fillPrefs(cfg) {
   renderLook(cfg.ui_accent);
-  for (const box of document.querySelectorAll("#perms input[data-pref]")) box.checked = cfg[box.dataset.pref] !== false;
+  for (const box of document.querySelectorAll("#perms input[data-pref], #tuneGroup input[data-pref]")) {
+    const k = box.dataset.pref;
+    box.checked = k === "invert_scroll" ? !!cfg[k] : cfg[k] !== false;
+  }
+  const sp = typeof cfg.pointer_speed === "number" ? cfg.pointer_speed : 1.0;
+  $("pointerSpeed").value = String(sp);
+  $("pointerSpeedVal").textContent = `${sp.toFixed(2)}×`;
+  const dw = typeof cfg.edge_dwell_ms === "number" ? cfg.edge_dwell_ms : 0;
+  $("edgeDwell").value = String(dw);
+  $("edgeDwellVal").textContent = `${dw} ms`;
+  const pu = typeof cfg.edge_push === "number" ? cfg.edge_push : 0;
+  $("edgePush").value = String(pu);
+  $("edgePushVal").textContent = `${pu} px`;
 }
-// Sharing switches apply at once.
-for (const box of document.querySelectorAll("#perms input[data-pref]")) {
+// Sharing & pointer switches apply at once.
+for (const box of document.querySelectorAll("#perms input[data-pref], #tuneGroup input[data-pref]")) {
   box.addEventListener("change", () => setPref({ [box.dataset.pref]: box.checked }));
 }
+function bindRange(id, valId, pref, fmt, parse) {
+  const input = $(id);
+  input.addEventListener("input", () => { $(valId).textContent = fmt(parse(input.value)); });
+  input.addEventListener("change", () => {
+    const v = parse(input.value);
+    $(valId).textContent = fmt(v);
+    setPref({ [pref]: v });
+  });
+}
+bindRange("pointerSpeed", "pointerSpeedVal", "pointer_speed", (v) => `${v.toFixed(2)}×`, (s) => Math.round(parseFloat(s) * 100) / 100);
+bindRange("edgeDwell", "edgeDwellVal", "edge_dwell_ms", (v) => `${v} ms`, (s) => parseInt(s, 10) || 0);
+bindRange("edgePush", "edgePushVal", "edge_push", (v) => `${v} px`, (s) => parseInt(s, 10) || 0);
 
 function renderLook(accent) {
   const box = $("accents");
@@ -172,8 +196,8 @@ function renderBanner() {
   }
   const err = s.error || s.status?.error;
   if (err) return showBanner(err);
-  if (s.wayland) {
-    return showBanner("This Linux desktop runs Wayland: your other computers can use its screen, but its own keyboard and mouse can't hop to them. Log in with an Xorg session for that.");
+  if (s.wayland && !s.wayland_ready) {
+    return showBanner("This Linux desktop runs Wayland. To share this computer's keyboard and mouse with others, add your user to the 'input' group (re-install OpenHop or log out and back in once so input permissions apply).");
   }
   $("banner").hidden = true;
 }
@@ -595,7 +619,181 @@ function render() {
   renderBanner();
   renderStatus();
   if (!dragging) renderGrid();
+  renderProfiles();
+  renderDiagnostics();
+  renderPeerTune();
   renderNearby();
+}
+
+// ------------------------------------------------------------------ desk profiles
+
+let profilesKey = "";
+function renderProfiles() {
+  const profiles = snap.config?.profiles || {};
+  const names = Object.keys(profiles).sort();
+  const key = JSON.stringify(names);
+  if (key === profilesKey) return;
+  profilesKey = key;
+  const box = $("profileChips");
+  box.replaceChildren();
+  for (const name of names) {
+    box.append(el("span", { class: "profile-chip" },
+      el("button", { type: "button", title: `Apply desk profile "${name}"`, onclick: async () => {
+        try {
+          const layout = await invoke("apply_profile", { name });
+          if (layout) {
+            form.layout = layout;
+            if (snap?.status) snap.status.layout = layout;
+          }
+          await refresh();
+        } catch (e) { showBanner(String(e)); }
+      } }, name),
+      el("button", { type: "button", class: "del", title: `Delete "${name}"`, "aria-label": `Delete ${name}`, onclick: async () => {
+        try { await invoke("delete_profile", { name }); await refresh(); } catch (e) { showBanner(String(e)); }
+      } }, "×"),
+    ));
+  }
+}
+
+async function saveCurrentProfile() {
+  const input = $("profileName");
+  const name = input.value.trim();
+  if (!name) { input.focus(); return; }
+  try {
+    const layout = snap?.status?.layout || form?.layout || null;
+    await invoke("save_profile", { name, layout });
+    input.value = "";
+    profilesKey = "";
+    await refresh();
+  } catch (e) { showBanner(String(e)); }
+}
+$("profileSaveBtn").addEventListener("click", saveCurrentProfile);
+$("profileName").addEventListener("keydown", (e) => { if (e.key === "Enter") saveCurrentProfile(); });
+
+// ------------------------------------------------------------------ live diagnostics & DDC/CI
+
+const DDC_OPTIONS = [
+  [0, "Off"],
+  [0x11, "HDMI 1"],
+  [0x12, "HDMI 2"],
+  [0x0f, "DisplayPort 1"],
+  [0x10, "DisplayPort 2"],
+  [0x1b, "USB-C"],
+  [0x03, "DVI 1"],
+  [0x01, "VGA 1"],
+];
+const SPEED_OPTIONS = [
+  [0, "Default"],
+  [0.5, "0.50×"],
+  [0.75, "0.75×"],
+  [1.0, "1.00×"],
+  [1.25, "1.25×"],
+  [1.5, "1.50×"],
+  [2.0, "2.00×"],
+];
+
+let diagKey = "";
+function renderDiagnostics() {
+  const st = snap.status;
+  const running = !!st?.running;
+  const diag = st?.diagnostics || {};
+  const peers = st?.peers || [];
+  const key = JSON.stringify([running, snap.wayland, snap.wayland_ready, diag, st?.active, peers.map((p) => [p.name, p.rtt_ms, p.link])]);
+  if (key === diagKey) return;
+  diagKey = key;
+  const box = $("diagList");
+  box.replaceChildren();
+  const capText = !running ? "Off"
+    : diag.capture_alive ? (snap.wayland ? "Healthy (Wayland native)" : "Healthy")
+    : "Recovering…";
+  const capCls = !running ? "" : diag.capture_alive ? "good" : "warn";
+  box.append(el("div", { class: "row" },
+    el("span", { class: "label" }, "Input Capture"),
+    el("span", { class: "diag-val " + capCls }, capText),
+  ));
+  if (running) {
+    const where = st.active || st.name || form?.name || "This computer";
+    box.append(el("div", { class: "row" },
+      el("span", { class: "label" }, "Active Screen"),
+      el("span", { class: "diag-val" + (diag.pinned ? " warn" : "") }, diag.pinned ? `${where} · Pinned` : where),
+    ));
+    if (diag.blocked_reason) {
+      box.append(el("div", { class: "row" },
+        el("span", { class: "label" }, "Edge Guard"),
+        el("span", { class: "diag-val warn" }, diag.blocked_reason),
+      ));
+    }
+    for (const p of peers) {
+      const rtt = typeof p.rtt_ms === "number" ? `${p.rtt_ms} ms` : "measuring…";
+      const link = p.link === "direct" ? "Cable" : "Wi-Fi / LAN";
+      box.append(el("div", { class: "row" },
+        el("span", { class: "label" }, p.name),
+        el("span", { class: "diag-val" }, `${rtt} · ${link}`),
+      ));
+    }
+  }
+}
+
+let peerTuneKey = "";
+function renderPeerTune() {
+  const st = snap.status;
+  const me = form?.name || st?.name || "This computer";
+  const peers = st?.peers || [];
+  const names = [me, ...peers.map((p) => p.name).filter((n) => n !== me)];
+  const block = $("peerTuneBlock");
+  block.hidden = !names.length;
+  const speeds = snap.config?.peer_speeds || {};
+  const ddcs = snap.config?.ddc_inputs || {};
+  const key = JSON.stringify([names, speeds, ddcs]);
+  if (key === peerTuneKey) return;
+  peerTuneKey = key;
+  const box = $("peerTuneList");
+  box.replaceChildren();
+  for (const name of names) {
+    const isMe = name === me;
+    const ctrls = el("div", { class: "tune-controls" });
+    if (!isMe) {
+      const spSel = el("select", { class: "value", title: `Pointer speed on ${name}`, "aria-label": `Pointer speed on ${name}` });
+      const curSp = typeof speeds[name] === "number" ? speeds[name] : 0;
+      for (const [v, lbl] of SPEED_OPTIONS) {
+        const opt = el("option", { value: String(v) }, lbl);
+        if (Math.abs(curSp - v) < 0.01) opt.selected = true;
+        spSel.append(opt);
+      }
+      spSel.addEventListener("change", () => {
+        const next = { ...(form.peer_speeds || {}) };
+        const v = parseFloat(spSel.value) || 0;
+        if (v <= 0) delete next[name];
+        else next[name] = v;
+        setPref({ peer_speeds: next });
+      });
+      ctrls.append(spSel);
+    }
+    const ddcSel = el("select", { class: "value", title: `Monitor DDC/CI input for ${name}`, "aria-label": `Monitor input for ${name}` });
+    const curDdc = typeof ddcs[name] === "number" ? ddcs[name] : 0;
+    for (const [code, lbl] of DDC_OPTIONS) {
+      const opt = el("option", { value: String(code) }, lbl);
+      if (curDdc === code) opt.selected = true;
+      ddcSel.append(opt);
+    }
+    ddcSel.addEventListener("change", () => {
+      const next = { ...(form.ddc_inputs || {}) };
+      const code = parseInt(ddcSel.value, 10) || 0;
+      if (code <= 0) delete next[name];
+      else next[name] = code;
+      setPref({ ddc_inputs: next });
+    });
+    ctrls.append(ddcSel);
+    if (isMe && curDdc > 0) {
+      ctrls.append(el("button", { type: "button", class: "link", title: "Test switching this monitor now", onclick: () => {
+        invoke("test_ddc", { code: curDdc }).catch((e) => showBanner(String(e)));
+      } }, "Test"));
+    }
+    box.append(el("div", { class: "row" },
+      el("span", { class: "label" }, isMe ? `${name} (this)` : name),
+      ctrls,
+    ));
+  }
 }
 
 async function refresh() {
@@ -609,6 +807,9 @@ async function refresh() {
   else {
     // Instant settings are saved as they change; keep them in step.
     form.ui_accent = snap.config.ui_accent;
+    form.profiles = snap.config.profiles || {};
+    form.peer_speeds = snap.config.peer_speeds || {};
+    form.ddc_inputs = snap.config.ddc_inputs || {};
   }
   window.OpenHopTheme.apply(null, form.ui_accent, snap.system_dark);
   if (form && !dirty) {
@@ -642,7 +843,8 @@ async function refreshOverview() {
   focusOn = o.focus;
   $("focusBtn").classList.toggle("on", o.focus);
   $("focusBtn").querySelector("span").textContent = o.focus ? "Focus on" : "Focus";
-  const key = JSON.stringify(o);
+  const peerMap = new Map((snap?.status?.peers || []).map((p) => [p.name, p]));
+  const key = JSON.stringify([o, (snap?.status?.peers || []).map((p) => [p.name, p.rtt_ms, p.link])]);
   if (key === overviewKey) return;
   overviewKey = key;
   const box = $("pcs");
@@ -650,11 +852,15 @@ async function refreshOverview() {
   $("pcsBlock").hidden = (o.computers || []).length < 2;
   for (const c of o.computers || []) {
     const st = c.status || {};
+    const p = peerMap.get(c.name);
     const here = (o.active || o.me) === c.name;
     const card = el("div", { class: "pc-card" + (here ? " here" : "") });
     const top = el("div", { class: "top" });
     top.innerHTML = st.battery ? PC_ICON.laptop : PC_ICON.desktop;
     top.append(el("span", {}, c.this ? `${c.name} (this)` : c.name));
+    if (p && typeof p.rtt_ms === "number") {
+      top.append(el("span", { class: "net-meta" }, p.link === "direct" ? `${p.rtt_ms}ms · Cable` : `${p.rtt_ms}ms`));
+    }
     card.append(top);
     const line = el("div", { class: "line" }, here ? el("span", { class: "pointer" }, "Pointer here") : (st.locked ? "Locked" : "Ready"));
     if (st.battery) {
@@ -699,6 +905,8 @@ function mockInvoke() {
     transfer_limit_mbps: 50, device_id: "a1", trusted: {}, server_device: null,
     theme_sync: true, dnd_sync: true, stream_quality: "high",
     window_drag: true, ui_accent: "blue", open_at_login: true, enabled: true,
+    pointer_speed: 1.0, peer_speeds: {}, invert_scroll: false, edge_dwell_ms: 0, edge_push: 0, game_guard: true,
+    profiles: {}, ddc_inputs: {},
   };
   let running = true;
   if (location.search.includes("client")) {
@@ -723,9 +931,10 @@ function mockInvoke() {
     running: true, role: cfg.role, name: cfg.name, os: "Windows",
     message: "Sharing with 2 computer(s)", error: null, active: "macbook",
     peers: [
-      { name: "macbook", os: "MacOs", addr: "192.168.1.31", screen: { x: 0, y: 0, w: 1512, h: 982 } },
-      { name: "ubuntu-box", os: "Linux", addr: "192.168.1.40", screen: { x: 0, y: 0, w: 2560, h: 1440 } },
+      { name: "macbook", os: "MacOs", addr: "192.168.1.31", screen: { x: 0, y: 0, w: 1512, h: 982 }, rtt_ms: 2, link: "network" },
+      { name: "ubuntu-box", os: "Linux", addr: "192.168.1.40", screen: { x: 0, y: 0, w: 2560, h: 1440 }, rtt_ms: 1, link: "direct" },
     ],
+    diagnostics: { capture_alive: true, pinned: false, blocked_reason: null },
     discovered: [
       { name: "macbook", os: "MacOs", role: "client", addr: "192.168.1.31:24850", device: "b2", link: "network" },
       { name: "ubuntu-box", os: "Linux", role: "client", addr: "169.254.20.2:24850", link: "direct", device: "c3" },
@@ -741,8 +950,11 @@ function mockInvoke() {
   } : null;
   return async (cmd, args) => {
     switch (cmd) {
-      case "snapshot": return { config: structuredClone(cfg), status: status(), os: "Windows", error: null, permission: null, wayland: false,
-        version: "0.3.0", update: { phase: "available", current: "0.3.0", latest: "0.3.1" } };
+      case "snapshot": return { config: structuredClone(cfg), status: status(), os: "Windows", error: null, permission: null, wayland: false, wayland_ready: false,
+        version: "2.2.0", update: { phase: "current", current: "2.2.0" } };
+      case "save_profile": cfg.profiles[args.name] = args.layout || cfg.layout; return null;
+      case "apply_profile": cfg.layout = cfg.profiles[args.name] || cfg.layout; return cfg.layout;
+      case "delete_profile": delete cfg.profiles[args.name]; return null;
       case "save_config": Object.assign(cfg, args.config); return null;
       case "set_layout": cfg.layout = args.layout; return null;
       case "update_prefs": Object.assign(cfg, args.prefs); return null;

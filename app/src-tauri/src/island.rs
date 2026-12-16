@@ -236,6 +236,7 @@ pub struct IslandState {
     /// The computer the pointer is on ("" = this one).
     active: String,
     here: bool,
+    pinned: bool,
     focus: bool,
     connected: usize,
     computers: Vec<Computer>,
@@ -649,6 +650,7 @@ pub fn island_state(handle: AppHandle, app: State<App>, island: State<Island>) -
             message: st.message.clone(),
             active: st.active.clone(),
             here: hub.pointer_here(),
+            pinned: st.diagnostics.pinned,
             focus: hub.focus(),
             connected: st.peers.len(),
             computers: hub.computers(),
@@ -670,6 +672,7 @@ pub fn island_state(handle: AppHandle, app: State<App>, island: State<Island>) -
             message: "OpenHop is off".into(),
             active: String::new(),
             here: true,
+            pinned: false,
             focus: false,
             connected: 0,
             computers: vec![],

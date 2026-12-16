@@ -50,8 +50,12 @@ struct Asset {
     browser_download_url: String,
 }
 
+fn agent_with_timeout(secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).user_agent(format!("OpenHop/{}", current())).build().into()
+}
+
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent(format!("OpenHop/{}", current())).build().into()
+    agent_with_timeout(30)
 }
 
 /// How this copy of OpenHop was installed, which decides the installer to fetch.
@@ -134,7 +138,7 @@ pub fn check() -> UpdateState {
 }
 
 fn download(url: &str, dest: &Path) -> Result<()> {
-    let mut resp = agent().get(url).call().context("download failed")?;
+    let mut resp = agent_with_timeout(300).get(url).call().context("download failed")?;
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok());
     let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
     let mut out = std::fs::File::create(dest)?;
@@ -154,6 +158,27 @@ fn download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn update_download_dir() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    {
+        let root = base.join("openhop").join("updates");
+        if std::fs::create_dir_all(&root).is_ok() {
+            // Clean up any leftover installers from previous updates.
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for e in entries.flatten() {
+                    let _ = std::fs::remove_dir_all(e.path()).or_else(|_| std::fs::remove_file(e.path()));
+                }
+            }
+            return root.join(format!("openhop-update-{}", std::process::id()));
+        }
+    }
+    std::env::temp_dir().join(format!("openhop-update-{}", std::process::id()))
+}
+
 /// Download and launch the installer. On success the caller should quit
 /// the app; a helper script finishes the install and reopens OpenHop.
 pub fn install() -> Result<()> {
@@ -166,7 +191,7 @@ pub fn install() -> Result<()> {
         let rel = fetch_release()?;
         let kind = install_kind();
         let asset = pick_asset(&rel.assets, kind).ok_or_else(|| anyhow!("this release has no installer for this system"))?;
-        let dir = std::env::temp_dir().join(format!("openhop-update-{}", std::process::id()));
+        let dir = update_download_dir();
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(&asset.name);
         download(&asset.browser_download_url, &file)?;

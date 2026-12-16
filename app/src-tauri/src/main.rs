@@ -38,6 +38,8 @@ struct Snapshot {
     error: Option<String>,
     permission: Option<String>,
     wayland: bool,
+    /// True when Linux Wayland native input capture (evdev + pointer tracking) is ready.
+    wayland_ready: bool,
     version: &'static str,
     update: updater::UpdateState,
     /// The computer's own light/dark setting, when OpenHop can read it.
@@ -123,6 +125,10 @@ fn wayland() -> bool {
     false
 }
 
+fn wayland_ready() -> bool {
+    openhop_core::platform::wayland_capture_ready()
+}
+
 #[tauri::command]
 fn snapshot(app: State<App>) -> Snapshot {
     let engine = app.engine.lock();
@@ -141,6 +147,7 @@ fn snapshot(app: State<App>) -> Snapshot {
         error: app.last_error.lock().clone(),
         permission: openhop_core::platform::check_permissions(false),
         wayland: wayland(),
+        wayland_ready: wayland_ready(),
         version: env!("CARGO_PKG_VERSION"),
         update: updater::state(),
         system_dark: system_dark(),
@@ -224,6 +231,14 @@ fn update_prefs(handle: AppHandle, app: State<App>, prefs: serde_json::Value) ->
                 "shared_folder_on",
                 "audio_here",
                 "airdrop_always",
+                "pointer_speed",
+                "peer_speeds",
+                "invert_scroll",
+                "edge_dwell_ms",
+                "edge_push",
+                "game_guard",
+                "ddc_inputs",
+                "profiles",
             ] {
                 if let Some(x) = p.get(k) {
                     obj.insert(k.into(), x.clone());
@@ -238,6 +253,7 @@ fn update_prefs(handle: AppHandle, app: State<App>, prefs: serde_json::Value) ->
     };
     if let Some(e) = app.engine.lock().as_ref() {
         e.hub().set_settings(openhop_core::extras::Settings::from_config(&cfg));
+        e.update_tune(openhop_core::engine::Tune::from_config(&cfg));
         let root = cfg.shared_folder_on.then(|| cfg.shared_folder.as_ref().map(PathBuf::from).unwrap_or_else(openhop_core::extras::folder::default_root));
         if root != e.hub().folder_root() {
             e.hub().set_folder_on(root);
@@ -384,6 +400,64 @@ fn set_layout(app: State<App>, layout: Layout) -> Result<(), String> {
     if let Some(e) = app.engine.lock().as_ref() {
         e.set_layout(layout);
     }
+    Ok(())
+}
+
+/// Save the current (or provided) screen layout as a named desk profile.
+#[tauri::command]
+fn save_profile(app: State<App>, name: String, layout: Option<Layout>) -> Result<(), String> {
+    let key = name.trim().to_string();
+    if key.is_empty() {
+        return Err("Profile name cannot be empty.".into());
+    }
+    let live_layout = layout.or_else(|| app.engine.lock().as_ref().map(|e| e.status().layout));
+    let mut cfg = app.config.lock();
+    let mut merged = merge_engine_fields(cfg.clone(), &app.path);
+    let to_save = live_layout.unwrap_or_else(|| merged.layout.clone());
+    merged.profiles.insert(key, to_save);
+    merged.save(&app.path).map_err(|e| e.to_string())?;
+    *cfg = merged;
+    Ok(())
+}
+
+/// Apply a saved desk profile immediately.
+#[tauri::command]
+fn apply_profile(app: State<App>, name: String) -> Result<Layout, String> {
+    let layout = {
+        let mut cfg = app.config.lock();
+        let mut merged = merge_engine_fields(cfg.clone(), &app.path);
+        let Some(layout) = merged.profiles.get(&name).cloned() else {
+            return Err(format!("Profile '{name}' not found."));
+        };
+        merged.layout = layout.clone();
+        merged.save(&app.path).map_err(|e| e.to_string())?;
+        *cfg = merged;
+        layout
+    };
+    if let Some(e) = app.engine.lock().as_ref() {
+        e.set_layout(layout.clone());
+    }
+    Ok(layout)
+}
+
+/// Delete a saved desk profile.
+#[tauri::command]
+fn delete_profile(app: State<App>, name: String) -> Result<(), String> {
+    let mut cfg = app.config.lock();
+    let mut merged = merge_engine_fields(cfg.clone(), &app.path);
+    merged.profiles.remove(&name);
+    merged.save(&app.path).map_err(|e| e.to_string())?;
+    *cfg = merged;
+    Ok(())
+}
+
+/// Test-switch this monitor's DDC/CI input source (VCP 0x60) right away.
+#[tauri::command]
+fn test_ddc(code: u8) -> Result<(), String> {
+    if code == 0 {
+        return Err("Pick a monitor input first.".into());
+    }
+    openhop_core::extras::ddc::switch_input(code);
     Ok(())
 }
 
@@ -670,6 +744,10 @@ fn main() {
             stop,
             reset_input,
             set_layout,
+            save_profile,
+            apply_profile,
+            delete_profile,
+            test_ddc,
             request_permission,
             toast_queue,
             toast_layout,
@@ -711,6 +789,7 @@ fn main() {
             tools::clip_use,
             tools::clip_pin,
             tools::clip_forget,
+            tools::clip_clear,
             tools::shelf_put,
             tools::shelf_take,
             tools::shelf_remove,

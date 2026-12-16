@@ -49,6 +49,11 @@ pub fn clip_forget(app: State<App>, id: u64) {
 }
 
 #[tauri::command]
+pub fn clip_clear(app: State<App>) {
+    with_engine(&app, |e| e.hub().clip_clear());
+}
+
+#[tauri::command]
 pub fn shelf_put(app: State<App>, paths: Vec<String>) {
     if !paths.is_empty() {
         with_engine(&app, |e| e.shelf_add(paths));

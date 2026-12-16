@@ -68,6 +68,7 @@
     .hints svg { width: 15px; height: 15px; display: block; }
     .hint-focus { color: #a5a3ff; }
     .hint-batt { color: var(--warn); }
+    .hint-pin { color: var(--warn); }
     .ring-progress { width: 15px; height: 15px; transform: rotate(-90deg); }
     .ring-progress circle { fill: none; stroke-width: 2.5; }
     .open .rest, .activity .rest, .live .rest { opacity: 0; transform: scale(.92); pointer-events: none; }
@@ -215,6 +216,10 @@
     .search svg { width: 15px; height: 15px; color: var(--faint); display: block; }
     .search input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; color: var(--ink); font: inherit; font-size: 13.5px; }
     .search input::placeholder { color: var(--faint); }
+    .clip-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .clip-bar .search { flex: 1; margin-bottom: 0; }
+    .clip-clear { height: 36px; padding: 0 12px; border-radius: 11px; background: var(--glass); color: var(--soft); font-size: 12px; font-weight: 600; white-space: nowrap; }
+    .clip-clear:hover { background: var(--glass-hi); color: var(--ink); }
 
     .list { max-height: 296px; overflow-y: auto; margin: 0 -6px; padding: 0 6px; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.2) transparent; }
     .row { box-sizing: border-box; display: flex; align-items: center; gap: 11px; width: 100%; text-align: left; padding: 8px 9px; border-radius: 12px; position: relative; }
@@ -437,9 +442,12 @@
       </section>
 
       <section class="view" data-view="clips">
-        <label class="search"><span id="clipGlass"></span><input id="clipQuery" placeholder="Search everything you copied" spellcheck="false" autocomplete="off"></label>
+        <div class="clip-bar">
+          <label class="search"><span id="clipGlass"></span><input id="clipQuery" placeholder="Search everything you copied" spellcheck="false" autocomplete="off"></label>
+          <button class="clip-clear" id="clipClear" title="Clear unpinned clipboard history">Clear</button>
+        </div>
         <div class="list" id="clipList"></div>
-        <p class="foot">Pick one to copy it again, on any computer. Press C in the island to come here.</p>
+        <p class="foot">Pick one to copy it again, on any computer. Press C in the island to come here. Password manager secrets are skipped.</p>
       </section>
 
       <section class="view" data-view="shelf">

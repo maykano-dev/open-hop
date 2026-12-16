@@ -9,6 +9,7 @@ pub mod airdrop;
 pub mod apps;
 pub mod audio;
 pub mod awake;
+pub mod ddc;
 pub mod folder;
 pub mod gnome_ext;
 pub mod icons;
@@ -782,6 +783,12 @@ impl Hub {
 
     pub fn clip_forget(&self, id: u64) {
         self.history.lock().retain(|(i, _)| i.id != id);
+        self.save_pins();
+    }
+
+    /// Clear unpinned items from clipboard history (pinned items stay).
+    pub fn clip_clear(&self) {
+        self.history.lock().retain(|(i, _)| i.pinned);
         self.save_pins();
     }
 

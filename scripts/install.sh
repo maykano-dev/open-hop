@@ -40,13 +40,43 @@ asset_url() {
   printf '%s' "$JSON" | grep -o '"browser_download_url": *"[^"]*"' | sed -E 's/.*"([^"]+)"$/\1/' | grep -E "$1" | head -n1
 }
 
-TMP="$(mktemp -d)"
+# Prefer a cache dir on $HOME if /tmp is tight or quota-limited (e.g. small tmpfs).
+make_tmp() {
+  local base="${TMPDIR:-/tmp}"
+  if [ -z "${TMPDIR:-}" ]; then
+    local avail_kb
+    avail_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [ -z "$avail_kb" ] || [ "$avail_kb" -lt 204800 ] 2>/dev/null; then
+      base="${XDG_CACHE_HOME:-$HOME/.cache}"
+      mkdir -p "$base" 2>/dev/null || base="$HOME"
+    fi
+  fi
+  mktemp -d "$base/openhop-install.XXXXXX"
+}
+TMP="$(make_tmp)"
 trap 'rm -rf "$TMP"' EXIT
 
 download() {
-  local url="$1" out="$TMP/$(basename "$1")"
-  info "Downloading $(basename "$url")…"
-  curl -fL --progress-bar "$url" -o "$out" || die "Download failed."
+  local url="$1" name out rc=0
+  name="$(basename "$url")"
+  out="$TMP/$name"
+  info "Downloading $name…"
+  curl -fL --progress-bar "$url" -o "$out" || rc=$?
+  # Exit 23 = write error (e.g. /tmp tmpfs full or quota exceeded): retry in $HOME/.cache.
+  if [ "$rc" -eq 23 ] && [ "${TMP#/tmp}" != "$TMP" ]; then
+    rm -f "$out"
+    local fallback="${XDG_CACHE_HOME:-$HOME/.cache}"
+    mkdir -p "$fallback" 2>/dev/null || fallback="$HOME"
+    local new_tmp
+    new_tmp="$(mktemp -d "$fallback/openhop-install.XXXXXX")"
+    rm -rf "$TMP"
+    TMP="$new_tmp"
+    out="$TMP/$name"
+    info "/tmp ran out of space — retrying download in $fallback…"
+    rc=0
+    curl -fL --progress-bar "$url" -o "$out" || rc=$?
+  fi
+  [ "$rc" -eq 0 ] || die "Download failed."
   printf '%s' "$out"
 }
 
@@ -88,14 +118,17 @@ case "$ARCH" in
 esac
 
 setup_uinput() {
-  # Lets OpenHop control this desktop under Wayland (the .deb/.rpm do this themselves).
-  info "Enabling virtual input (uinput)…"
+  # Lets OpenHop control and capture input under Wayland (the .deb/.rpm do this themselves).
+  info "Enabling virtual input (uinput) and Wayland input capture…"
   $SUDO modprobe uinput 2>/dev/null || true
   echo uinput | $SUDO tee /etc/modules-load.d/openhop-uinput.conf >/dev/null
-  echo 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+  printf '%s\n' \
+    'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+    'KERNEL=="event*", SUBSYSTEM=="input", GROUP="input", MODE="0660", TAG+="uaccess"' \
     | $SUDO tee /etc/udev/rules.d/60-openhop-uinput.rules >/dev/null
   $SUDO udevadm control --reload-rules 2>/dev/null || true
   $SUDO udevadm trigger --name-match=uinput 2>/dev/null || true
+  $SUDO udevadm trigger --subsystem-match=input 2>/dev/null || true
   $SUDO usermod -aG input "${SUDO_USER:-$USER}" 2>/dev/null || true
 }
 

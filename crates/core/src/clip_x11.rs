@@ -376,6 +376,12 @@ impl Offer<'_> {
         self.reader.fetch(atom, wait)
     }
 
+    /// Whether a password manager or privacy-aware app marked this clipboard
+    /// item as concealed/transient so it should not be synced or recorded.
+    pub fn is_sensitive(&self) -> bool {
+        self.targets.iter().any(|(_, name)| crate::clipboard::is_sensitive_format(name))
+    }
+
     /// Whether a file manager put this here.
     pub fn from_file_manager(&self) -> bool {
         self.has("x-special/gnome-copied-files").is_some() || self.has("text/uri-list").is_some()
