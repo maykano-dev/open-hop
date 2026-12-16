@@ -6,7 +6,7 @@ use crate::protocol::{MouseButton, Rect};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,12 +38,21 @@ const M_SYSKEYUP: u32 = 0x105;
 const APP_GRAB: u32 = 0x8000 + 1;
 const APP_RELEASE: u32 = 0x8000 + 2;
 const APP_IDLE: u32 = 0x8000 + 3;
+const APP_SUSPEND: u32 = 0x8000 + 4;
+const APP_RESUME: u32 = 0x8000 + 5;
+const APP_RESET: u32 = 0x8000 + 6;
+const APP_REHOOK: u32 = 0x8000 + 7;
+const M_DISPLAYCHANGE: u32 = 0x007E;
+const M_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const LLMHF_INJECTED: u32 = 0x1;
 const LLKHF_EXTENDED: u32 = 0x1;
 const LLKHF_INJECTED: u32 = 0x10;
 
-static TX: OnceLock<Sender<InputEvent>> = OnceLock::new();
+static TX: parking_lot::RwLock<Option<Sender<InputEvent>>> = parking_lot::RwLock::new(None);
+static ALIVE: AtomicBool = AtomicBool::new(false);
 static GRABBED: AtomicBool = AtomicBool::new(false);
 /// Grabbed, but letting OpenHop's own input through to control a window.
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
@@ -80,9 +89,26 @@ pub fn virtual_screen() -> Rect {
 }
 
 fn send(ev: InputEvent) {
-    if let Some(tx) = TX.get() {
-        let _ = tx.try_send(ev);
+    // Non-blocking read: never stall inside WH_MOUSE_LL / WH_KEYBOARD_LL.
+    if let Some(guard) = TX.try_read() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.try_send(ev);
+        }
     }
+}
+
+fn post_cmd(msg: u32, w: usize, l: isize) -> bool {
+    let h = BLANK.load(Ordering::SeqCst);
+    if h != 0 {
+        if unsafe { PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(w), LPARAM(l)) }.is_ok() {
+            return true;
+        }
+    }
+    let tid = HOOK_THREAD.load(Ordering::SeqCst);
+    if tid == 0 {
+        return false;
+    }
+    unsafe { PostThreadMessageW(tid, msg, WPARAM(w), LPARAM(l)).is_ok() }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -117,10 +143,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 return LRESULT(1); // swallow: the cursor stays parked locally
             } else if msg == M_MOUSEMOVE {
                 if IDLE_HIDDEN.swap(false, Ordering::SeqCst) {
-                    let h = BLANK.load(Ordering::SeqCst);
-                    if h != 0 {
-                        let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
-                    }
+                    // Never call ShowWindow synchronously inside WH_MOUSE_LL:
+                    // blocking past LowLevelHooksTimeout makes Windows silently
+                    // remove the hook. Post asynchronously to the hook thread.
+                    let _ = post_cmd(APP_IDLE, 0, 0);
                 }
                 send(InputEvent::LocalMove { x: info.pt.x, y: info.pt.y });
             }
@@ -165,9 +191,20 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 unsafe extern "system" fn blank_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_SETCURSOR {
-        SetCursor(None);
-        return LRESULT(1);
+    match msg {
+        WM_SETCURSOR => {
+            SetCursor(None);
+            return LRESULT(1);
+        }
+        M_DISPLAYCHANGE => {
+            // Monitor hotplug or resolution change: refresh bounds and hooks.
+            let _ = PostMessageW(Some(hwnd), APP_REHOOK, WPARAM(0), LPARAM(0));
+        }
+        M_POWERBROADCAST if matches!(wparam.0, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) => {
+            // Woke from sleep/hibernate: reinstall low-level hooks cleanly.
+            let _ = PostMessageW(Some(hwnd), APP_REHOOK, WPARAM(0), LPARAM(0));
+        }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -203,7 +240,11 @@ pub struct WinCapture;
 impl WinCapture {
     pub fn start(tx: Sender<InputEvent>) -> Result<Arc<WinCapture>> {
         dpi_aware();
-        TX.set(tx).map_err(|_| anyhow!("capture already started"))?;
+        *TX.write() = Some(tx);
+        if ALIVE.load(Ordering::SeqCst) {
+            let _ = post_cmd(APP_RESET, 0, 0);
+            return Ok(Arc::new(WinCapture));
+        }
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
         std::thread::Builder::new().name("win-hooks".into()).spawn(move || unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default();
@@ -214,19 +255,32 @@ impl WinCapture {
                 return;
             }
             LAST_HOOK_TICK.store(GetTickCount(), Ordering::Relaxed);
-            // Watchdog: every 2 s, if there was user input the hooks never saw, reinstall them.
+            // Watchdog: every 2 s, verify hooks are still receiving user input.
             let _ = SetTimer(None, 0, 2000, None);
             let blank = create_blank_window(hinst);
             if let Some(h) = blank {
                 BLANK.store(h.0 as isize, Ordering::SeqCst);
             }
             HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+            ALIVE.store(true, Ordering::SeqCst);
             let _ = ready_tx.try_send(Ok(()));
+            let reinstall = |mouse: &mut windows::core::Result<HHOOK>, kbd: &mut windows::core::Result<HHOOK>| unsafe {
+                if let Ok(h) = &*mouse {
+                    let _ = UnhookWindowsHookEx(*h);
+                }
+                if let Ok(h) = &*kbd {
+                    let _ = UnhookWindowsHookEx(*h);
+                }
+                *mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(hinst), 0);
+                *kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinst), 0);
+                LAST_HOOK_TICK.store(GetTickCount(), Ordering::Relaxed);
+            };
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 match msg.message {
                     APP_GRAB => {
                         IDLE_HIDDEN.store(false, Ordering::SeqCst);
+                        SUSPENDED.store(false, Ordering::SeqCst);
                         GRAB_KEYS.lock().clear();
                         let r = virtual_screen();
                         let (cx, cy) = r.center();
@@ -244,7 +298,7 @@ impl WinCapture {
                             if hide {
                                 let r = virtual_screen();
                                 let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            } else if IDLE_HIDDEN.load(Ordering::SeqCst) {
+                            } else {
                                 let _ = ShowWindow(h, SW_HIDE);
                             }
                         }
@@ -252,26 +306,75 @@ impl WinCapture {
                     }
                     APP_RELEASE => {
                         GRABBED.store(false, Ordering::SeqCst);
+                        SUSPENDED.store(false, Ordering::SeqCst);
+                        IDLE_HIDDEN.store(false, Ordering::SeqCst);
+                        GRAB_KEYS.lock().clear();
                         if let Some(h) = blank {
                             let _ = ShowWindow(h, SW_HIDE);
                         }
                         let _ = SetCursorPos(msg.wParam.0 as i32, msg.lParam.0 as i32);
                     }
+                    APP_SUSPEND => {
+                        if let Some(h) = blank {
+                            let _ = ShowWindow(h, SW_HIDE);
+                        }
+                    }
+                    APP_RESUME => {
+                        if GRABBED.load(Ordering::SeqCst) && !SUSPENDED.load(Ordering::SeqCst) {
+                            let r = virtual_screen();
+                            let (cx, cy) = r.center();
+                            CX.store(cx, Ordering::Relaxed);
+                            CY.store(cy, Ordering::Relaxed);
+                            let _ = SetCursorPos(cx, cy);
+                            if let Some(h) = blank {
+                                let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            }
+                        }
+                    }
+                    APP_RESET => {
+                        log::info!("Windows capture reset: releasing grabs and reinstalling input hooks");
+                        GRABBED.store(false, Ordering::SeqCst);
+                        SUSPENDED.store(false, Ordering::SeqCst);
+                        IDLE_HIDDEN.store(false, Ordering::SeqCst);
+                        GRAB_KEYS.lock().clear();
+                        if let Some(h) = blank {
+                            let _ = ShowWindow(h, SW_HIDE);
+                        }
+                        reinstall(&mut mouse, &mut kbd);
+                    }
+                    APP_REHOOK => {
+                        log::info!("Windows display/power event: refreshing input hooks and bounds");
+                        reinstall(&mut mouse, &mut kbd);
+                        if GRABBED.load(Ordering::SeqCst) && !SUSPENDED.load(Ordering::SeqCst) {
+                            let r = virtual_screen();
+                            let (cx, cy) = r.center();
+                            CX.store(cx, Ordering::Relaxed);
+                            CY.store(cy, Ordering::Relaxed);
+                            let _ = SetCursorPos(cx, cy);
+                            if let Some(h) = blank {
+                                let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            }
+                        }
+                    }
                     WM_TIMER => {
+                        let hooks_broken = mouse.is_err() || kbd.is_err();
                         let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-                        if GetLastInputInfo(&mut lii).as_bool() {
+                        let silent = if GetLastInputInfo(&mut lii).as_bool() {
                             let seen = LAST_HOOK_TICK.load(Ordering::Relaxed);
-                            if lii.dwTime.wrapping_sub(seen) as i32 > 1500 {
-                                log::warn!("input hooks went silent; reinstalling");
-                                if let Ok(h) = &mouse {
-                                    let _ = UnhookWindowsHookEx(*h);
+                            lii.dwTime.wrapping_sub(seen) as i32 > 1500
+                        } else {
+                            false
+                        };
+                        if hooks_broken || silent {
+                            log::warn!("input hooks went silent; reinstalling");
+                            reinstall(&mut mouse, &mut kbd);
+                        }
+                        if GRABBED.load(Ordering::SeqCst) && !SUSPENDED.load(Ordering::SeqCst) {
+                            if let Some((px, py)) = cursor_pos() {
+                                let (cx, cy) = (CX.load(Ordering::Relaxed), CY.load(Ordering::Relaxed));
+                                if (px - cx).abs() > 4 || (py - cy).abs() > 4 {
+                                    let _ = SetCursorPos(cx, cy);
                                 }
-                                if let Ok(h) = &kbd {
-                                    let _ = UnhookWindowsHookEx(*h);
-                                }
-                                mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(hinst), 0);
-                                kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinst), 0);
-                                LAST_HOOK_TICK.store(GetTickCount(), Ordering::Relaxed);
                             }
                         }
                     }
@@ -281,6 +384,9 @@ impl WinCapture {
                     }
                 }
             }
+            ALIVE.store(false, Ordering::SeqCst);
+            BLANK.store(0, Ordering::SeqCst);
+            HOOK_THREAD.store(0, Ordering::SeqCst);
         })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Arc::new(WinCapture)),
@@ -288,26 +394,23 @@ impl WinCapture {
             Err(_) => Err(anyhow!("hook thread exited")),
         }
     }
-
-    fn post(&self, msg: u32, w: usize, l: isize) -> bool {
-        let tid = HOOK_THREAD.load(Ordering::SeqCst);
-        unsafe { PostThreadMessageW(tid, msg, WPARAM(w), LPARAM(l)).is_ok() }
-    }
 }
 
 impl Capture for WinCapture {
+    fn is_alive(&self) -> bool {
+        ALIVE.load(Ordering::Relaxed)
+    }
+    fn reset(&self) {
+        SUSPENDED.store(false, Ordering::SeqCst);
+        let _ = post_cmd(APP_RESET, 0, 0);
+    }
     fn suspend(&self, _pointer: bool) -> bool {
         if !GRABBED.load(Ordering::SeqCst) {
             return false;
         }
         SUSPENDED.store(true, Ordering::SeqCst);
-        let h = BLANK.load(Ordering::SeqCst);
-        if h != 0 {
-            // The cover window would catch the clicks: hide it meanwhile.
-            unsafe {
-                let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
-            }
-        }
+        // Hide the cover window on its owning thread (never cross-thread).
+        let _ = post_cmd(APP_SUSPEND, 0, 0);
         true
     }
     fn resume(&self) {
@@ -315,23 +418,18 @@ impl Capture for WinCapture {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
-        unsafe {
-            let _ = SetCursorPos(CX.load(Ordering::Relaxed), CY.load(Ordering::Relaxed));
-            let h = BLANK.load(Ordering::SeqCst);
-            if h != 0 && GRABBED.load(Ordering::SeqCst) {
-                let r = virtual_screen();
-                let _ = SetWindowPos(HWND(h as *mut _), Some(HWND_TOPMOST), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-        }
+        let _ = post_cmd(APP_RESUME, 0, 0);
     }
     fn grab(&self) -> bool {
-        self.post(APP_GRAB, 0, 0)
+        ALIVE.load(Ordering::Relaxed) && post_cmd(APP_GRAB, 0, 0)
     }
     fn idle_cursor(&self, hidden: bool) {
-        let _ = self.post(APP_IDLE, hidden as usize, 0);
+        let _ = post_cmd(APP_IDLE, hidden as usize, 0);
     }
     fn release(&self, x: i32, y: i32) {
-        let _ = self.post(APP_RELEASE, x as isize as usize, y as isize);
+        SUSPENDED.store(false, Ordering::SeqCst);
+        IDLE_HIDDEN.store(false, Ordering::SeqCst);
+        let _ = post_cmd(APP_RELEASE, x as isize as usize, y as isize);
     }
     fn screen(&self) -> Rect {
         virtual_screen()

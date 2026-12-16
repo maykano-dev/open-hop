@@ -9,6 +9,8 @@ use crate::protocol::{MouseButton, Rect};
 use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode, UinputAbsSetup};
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
 
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
@@ -16,15 +18,20 @@ const BTN_MIDDLE: u16 = 0x112;
 const BTN_SIDE: u16 = 0x113;
 const BTN_EXTRA: u16 = 0x114;
 
+/// High-resolution virtual tablet axis range so live display resizes / monitor
+/// hotplugs never clip absolute cursor coordinates.
+const ABS_MAX: i32 = 65535;
+
 pub struct UinputInjector {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
-    rect: Rect,
+    override_screen: Option<Rect>,
+    cached: Mutex<(Instant, Rect)>,
     wheel: WheelAccum,
 }
 
 impl UinputInjector {
-    pub fn new(rect: Rect) -> Result<UinputInjector> {
+    pub fn new(rect: Rect, override_screen: Option<Rect>) -> Result<UinputInjector> {
         let hint = "cannot open /dev/uinput. Install the udev rule from packaging/linux and add \
                     yourself to the 'input' group (see README), then log out and back in";
         let mut kb_keys = AttributeSet::<KeyCode>::new();
@@ -41,10 +48,10 @@ impl UinputInjector {
         for r in [RelativeAxisCode::REL_WHEEL, RelativeAxisCode::REL_HWHEEL, RelativeAxisCode::REL_WHEEL_HI_RES, RelativeAxisCode::REL_HWHEEL_HI_RES] {
             rel.insert(r);
         }
-        // An absolute pointer (like a VM "tablet"): the compositor maps the
-        // axis range onto the whole desktop, so positions are exact.
-        let abs_x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, 0, rect.w.max(1) - 1, 0, 0, 1));
-        let abs_y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, 0, rect.h.max(1) - 1, 0, 0, 1));
+        // An absolute pointer (like a VM "tablet") over a fixed 0..65535 range:
+        // the compositor maps it onto the whole desktop even if monitors change.
+        let abs_x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, 0, ABS_MAX, 0, 0, 1));
+        let abs_y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, 0, ABS_MAX, 0, 0, 1));
         let pointer = VirtualDevice::builder()?
             .name("OpenHop virtual pointer")
             .with_keys(&btns)?
@@ -55,7 +62,21 @@ impl UinputInjector {
             .context(hint)?;
         // Give the compositor a moment to pick up the new devices.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        Ok(UinputInjector { keyboard, pointer, rect, wheel: WheelAccum::default() })
+        Ok(UinputInjector { keyboard, pointer, override_screen, cached: Mutex::new((Instant::now(), rect)), wheel: WheelAccum::default() })
+    }
+
+    fn current_screen(&self) -> Rect {
+        if let Some(r) = self.override_screen {
+            return r;
+        }
+        let mut c = self.cached.lock();
+        if c.0.elapsed() >= Duration::from_secs(2) {
+            if let Some(r) = super::linux_x11::root_rect() {
+                c.1 = r;
+            }
+            c.0 = Instant::now();
+        }
+        c.1
     }
 }
 
@@ -65,9 +86,12 @@ fn ev(t: EventType, code: u16, value: i32) -> InputEvent {
 
 impl Injector for UinputInjector {
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
-        let x = (x - self.rect.x).clamp(0, self.rect.w - 1);
-        let y = (y - self.rect.y).clamp(0, self.rect.h - 1);
-        self.pointer.emit(&[ev(EventType::ABSOLUTE, AbsoluteAxisCode::ABS_X.0, x), ev(EventType::ABSOLUTE, AbsoluteAxisCode::ABS_Y.0, y)])?;
+        let r = self.current_screen();
+        let rx = (x - r.x).clamp(0, (r.w - 1).max(0));
+        let ry = (y - r.y).clamp(0, (r.h - 1).max(0));
+        let ax = ((rx as i64 * ABS_MAX as i64 + (r.w as i64 - 1) / 2) / (r.w as i64 - 1).max(1)) as i32;
+        let ay = ((ry as i64 * ABS_MAX as i64 + (r.h as i64 - 1) / 2) / (r.h as i64 - 1).max(1)) as i32;
+        self.pointer.emit(&[ev(EventType::ABSOLUTE, AbsoluteAxisCode::ABS_X.0, ax), ev(EventType::ABSOLUTE, AbsoluteAxisCode::ABS_Y.0, ay)])?;
         Ok(())
     }
     fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
@@ -110,6 +134,6 @@ impl Injector for UinputInjector {
         Ok(())
     }
     fn screen(&self) -> Rect {
-        self.rect
+        self.current_screen()
     }
 }

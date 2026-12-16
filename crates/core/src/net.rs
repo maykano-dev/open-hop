@@ -88,6 +88,12 @@ fn read_frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<()> {
 /// key press after it waits behind all of it, which on Wi-Fi is easily a
 /// tenth of a second or more.
 fn keep_queue_short(stream: &TcpStream) {
+    // Enable OS-level TCP keepalive so silent sleep / Wi-Fi drops are noticed
+    // even if no application write is in flight.
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(3));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -237,7 +243,7 @@ impl Link {
     pub fn new(sender: SecureSender, on_dead: impl FnOnce() + Send + 'static) -> Link {
         use std::sync::atomic::Ordering;
         let (ctl, ctl_rx) = crossbeam_channel::unbounded::<Msg>();
-        let (bulk, bulk_rx) = crossbeam_channel::bounded::<Msg>(16);
+        let (bulk, bulk_rx) = crossbeam_channel::bounded::<Msg>(64);
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let link = Link { ctl, bulk, dead: dead.clone(), sender: sender.clone() };
         std::thread::Builder::new()
@@ -298,6 +304,29 @@ impl Link {
                 return false;
             }
             match self.bulk.send_timeout(msg, Duration::from_millis(500)) {
+                Ok(()) => return true,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
+    /// Queue bulk data, waiting up to `timeout` before giving up (so a slow
+    /// destination never freezes another peer's reader thread).
+    pub fn send_bulk_timeout(&self, msg: Msg, timeout: Duration) -> bool {
+        if self.is_dead() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut msg = msg;
+        loop {
+            if self.is_dead() {
+                return false;
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            match self.bulk.send_timeout(msg, rem.min(Duration::from_millis(200))) {
                 Ok(()) => return true,
                 Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
                 Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
@@ -398,5 +427,26 @@ mod tests {
     fn wrong_passphrase_rejected() {
         let (a, _b) = pair("one", "two");
         assert!(a.is_err());
+    }
+
+    #[test]
+    fn bulk_timeout_does_not_block_forever_on_stalled_peer() {
+        let (a, b) = pair("pw", "pw");
+        let (tx, _) = a.unwrap();
+        let (_rx_tx, _rx) = b.unwrap();
+        let link = Link::new(tx, || {});
+        // Fill the bulk queue while the peer isn't reading.
+        let payload = Msg::ClipPart { origin: String::new(), id: 1, total: 1, data: vec![0; 64 * 1024] };
+        let start = std::time::Instant::now();
+        let mut timed_out = false;
+        for _ in 0..200 {
+            if !link.send_bulk_timeout(payload.clone(), Duration::from_millis(80)) {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(timed_out, "send_bulk_timeout should fail promptly when peer stalls");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        link.close();
     }
 }

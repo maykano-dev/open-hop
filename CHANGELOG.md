@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.4
+
+### Fixed
+- **Mouse and keyboard sharing stopping until you quit and reopen OpenHop** across Windows, macOS and Linux:
+  - **Self-healing input capture:** Replaced the process-lifetime capture lock with a supervised capture manager that automatically recovers if an OS hook/capture thread exits, instead of spinning silently on a closed channel.
+  - **Windows:** Removed synchronous `ShowWindow` calls from inside `WH_MOUSE_LL` and cross-thread window calls during suspend/resume, routed commands through `PostMessageW`, added `WM_POWERBROADCAST` / `WM_DISPLAYCHANGE` hook refresh, and re-parks drifted cursors after UAC or lock screens.
+  - **macOS:** Added a `CGEventTapIsEnabled` watchdog that re-enables or recreates the event tap after sleep/wake, Fast User Switching, or Secure Input, and unified CoreGraphics cursor hide/show tracking so cursor visibility can't drift out of balance.
+  - **Linux (X11 & Wayland):** X11 capture now reconnects on transient X errors and refreshes screen geometry on monitor hotplug; `uinput` uses a fixed high-res tablet axis mapped dynamically to the current screen; X11 pointer/monitor queries reuse a cached connection.
+  - **Engine & network stability:** Reconnecting peers match by authenticated device ID (surviving Wi-Fi ↔ cable / IPv6 / DHCP IP changes without breaking the layout), failed client `DriveStart` grabs roll back cleanly, lost OS grabs self-heal, bulk window/file routing no longer blocks input reader or engine threads, TCP keepalives and IPv6 multicast refresh handle sleep/wake, and high-polling-rate mice coalesce deltas smoothly.
+  - **Desktop watchdog & instant recovery:** The background watchdog now restarts an unexpectedly exited engine, Pin shortcut is unified to `Ctrl+Alt+Shift+Space`, and **Reset Mouse & Keyboard** (`Ctrl+Alt+Shift+R`, tray menu, and Settings › Options) resets hooks/grabs without restarting.
+
 ## v2.1.3
 
 ### Fixed

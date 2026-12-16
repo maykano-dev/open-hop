@@ -6,8 +6,9 @@ use crate::protocol::{MouseButton, Rect};
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -51,6 +52,8 @@ enum Cmd {
     Resume,
     KeyboardPass(bool),
     IdleCursor(bool),
+    /// Force-ungrab, restore cursor visibility, and refresh desktop geometry.
+    Reset,
 }
 
 /// Carrying a file drag to another screen. The drag source (a file manager)
@@ -127,32 +130,88 @@ fn refuse_drop(conn: &RustConnection, shield: Window, a: &XdndAtoms, ev: &x11rb:
 pub struct X11Capture {
     cmd: Sender<Cmd>,
     screen: Arc<Mutex<Rect>>,
+    alive: Arc<AtomicBool>,
+}
+
+fn connect_x11(override_screen: Option<Rect>) -> Result<(RustConnection, Window, Rect)> {
+    let (conn, n) = x11rb::connect(None).context("cannot connect to the X server (is DISPLAY set?)")?;
+    let root = conn.setup().roots[n].root;
+    let s = &conn.setup().roots[n];
+    let rect = override_screen.unwrap_or(Rect { x: 0, y: 0, w: s.width_in_pixels as i32, h: s.height_in_pixels as i32 });
+    conn.xfixes_query_version(5, 0)?.reply().context("XFIXES extension missing")?;
+    // Without this, X sends fake release/press pairs while a key auto-repeats.
+    if conn.xkb_use_extension(1, 0)?.reply().map(|r| r.supported).unwrap_or(false) {
+        let flag = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        let _ = conn.xkb_per_client_flags(xkb::ID::USE_CORE_KBD.into(), flag, flag, 0u32.into(), 0u32.into(), 0u32.into())?.reply();
+    }
+    Ok((conn, root, rect))
+}
+
+fn refresh_root_rect(conn: &RustConnection, root: Window, override_screen: Option<Rect>, fallback: Rect) -> Rect {
+    if let Some(r) = override_screen {
+        return r;
+    }
+    conn.get_geometry(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|g| Rect { x: 0, y: 0, w: (g.width as i32).max(1), h: (g.height as i32).max(1) })
+        .unwrap_or(fallback)
 }
 
 impl X11Capture {
     pub fn start(tx: Sender<InputEvent>, override_screen: Option<Rect>) -> Result<X11Capture> {
-        let (conn, n) = x11rb::connect(None).context("cannot connect to the X server (is DISPLAY set?)")?;
-        let root = conn.setup().roots[n].root;
-        let s = &conn.setup().roots[n];
-        let rect = override_screen.unwrap_or(Rect { x: 0, y: 0, w: s.width_in_pixels as i32, h: s.height_in_pixels as i32 });
-        conn.xfixes_query_version(5, 0)?.reply().context("XFIXES extension missing")?;
-        // Without this, X sends fake release/press pairs while a key auto-repeats.
-        if conn.xkb_use_extension(1, 0)?.reply().map(|r| r.supported).unwrap_or(false) {
-            let flag = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
-            let _ = conn.xkb_per_client_flags(xkb::ID::USE_CORE_KBD.into(), flag, flag, 0u32.into(), 0u32.into(), 0u32.into())?.reply();
-        }
+        let (conn, root, rect) = connect_x11(override_screen)?;
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let screen = Arc::new(Mutex::new(rect));
+        let alive = Arc::new(AtomicBool::new(true));
+        let screen_ref = screen.clone();
+        let alive_ref = alive.clone();
         std::thread::Builder::new().name("x11-capture".into()).spawn(move || {
-            if let Err(e) = capture_loop(conn, root, rect, tx, cmd_rx) {
-                log::error!("X11 capture stopped: {e:#}");
+            let mut conn_opt = Some((conn, root, rect));
+            let mut failures = 0u32;
+            loop {
+                let (c, r, rect) = match conn_opt.take() {
+                    Some(v) => v,
+                    None => match connect_x11(override_screen) {
+                        Ok(v) => {
+                            log::info!("X11 capture reconnected");
+                            *screen_ref.lock() = v.2;
+                            failures = 0;
+                            v
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            if failures >= 20 {
+                                log::error!("X11 capture gave up reconnecting after {failures} tries: {e:#}");
+                                break;
+                            }
+                            log::warn!("X11 capture reconnect attempt {failures} failed: {e:#}");
+                            std::thread::sleep(Duration::from_millis((500 * failures as u64).min(3000)));
+                            continue;
+                        }
+                    },
+                };
+                match capture_loop(c, r, rect, override_screen, &screen_ref, &tx, &cmd_rx) {
+                    Ok(()) => break,
+                    Err(e) => {
+                        log::warn!("X11 capture connection error ({e:#}); reconnecting…");
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
             }
+            alive_ref.store(false, Ordering::SeqCst);
         })?;
-        Ok(X11Capture { cmd: cmd_tx, screen })
+        Ok(X11Capture { cmd: cmd_tx, screen, alive })
     }
 }
 
 impl Capture for X11Capture {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+    fn reset(&self) {
+        let _ = self.cmd.send(Cmd::Reset);
+    }
     fn suspend(&self, pointer: bool) -> bool {
         let (tx, rx) = crossbeam_channel::bounded(1);
         if self.cmd.send(Cmd::Suspend(tx, pointer)).is_err() {
@@ -223,8 +282,17 @@ fn try_grab_for(conn: &RustConnection, root: Window, tries: u32) -> Result<()> {
     bail!("could not grab pointer/keyboard")
 }
 
-fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<InputEvent>, cmd_rx: Receiver<Cmd>) -> Result<()> {
-    let (cx, cy) = rect.center();
+fn capture_loop(
+    conn: RustConnection,
+    root: Window,
+    mut rect: Rect,
+    override_screen: Option<Rect>,
+    screen_out: &Arc<Mutex<Rect>>,
+    tx: &Sender<InputEvent>,
+    cmd_rx: &Receiver<Cmd>,
+) -> Result<()> {
+    let (mut cx, mut cy) = rect.center();
+    let mut last_geo_check = Instant::now();
     let mut grabbed = false;
     let mut carry: Option<Carry> = None;
     // Let go for a moment so OpenHop's own input reaches a window here
@@ -264,6 +332,9 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
             match next {
                 Ok(Cmd::Grab(reply, drag))
                     if !grabbed && carry.is_none() && !drag && xi_ok && {
+                        rect = refresh_root_rect(&conn, root, override_screen, rect);
+                        *screen_out.lock() = rect;
+                        (cx, cy) = rect.center();
                         xi = xi_grab(&conn, root, (cx, cy)).unwrap_or_default();
                         !xi.is_empty()
                     } =>
@@ -275,35 +346,40 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
                     conn.flush()?;
                     let _ = reply.send(true);
                 }
-                Ok(Cmd::Grab(reply, drag)) if !grabbed && carry.is_none() => match try_grab(&conn, root) {
-                    Ok(()) => {
-                        grabbed = true;
-                        held.clear();
-                        conn.xfixes_hide_cursor(root)?;
-                        conn.warp_pointer(NONE, root, 0, 0, 0, 0, cx as i16, cy as i16)?;
-                        conn.flush()?;
-                        let _ = reply.send(true);
-                    }
-                    Err(_) if drag && left_down(&conn, root).unwrap_or(false) => match make_shield(&conn, root, (cx, cy), &xa) {
-                        Ok(shield) => {
-                            log::info!("the drag source holds the pointer; following it until the drop");
+                Ok(Cmd::Grab(reply, drag)) if !grabbed && carry.is_none() => {
+                    rect = refresh_root_rect(&conn, root, override_screen, rect);
+                    *screen_out.lock() = rect;
+                    (cx, cy) = rect.center();
+                    match try_grab(&conn, root) {
+                        Ok(()) => {
+                            grabbed = true;
                             held.clear();
                             conn.xfixes_hide_cursor(root)?;
                             conn.warp_pointer(NONE, root, 0, 0, 0, 0, cx as i16, cy as i16)?;
                             conn.flush()?;
-                            carry = Some(Carry { shield, released: false, last_try: std::time::Instant::now() });
                             let _ = reply.send(true);
                         }
+                        Err(_) if drag && left_down(&conn, root).unwrap_or(false) => match make_shield(&conn, root, (cx, cy), &xa) {
+                            Ok(shield) => {
+                                log::info!("the drag source holds the pointer; following it until the drop");
+                                held.clear();
+                                conn.xfixes_hide_cursor(root)?;
+                                conn.warp_pointer(NONE, root, 0, 0, 0, 0, cx as i16, cy as i16)?;
+                                conn.flush()?;
+                                carry = Some(Carry { shield, released: false, last_try: std::time::Instant::now() });
+                                let _ = reply.send(true);
+                            }
+                            Err(e) => {
+                                log::warn!("could not carry the drag: {e:#}");
+                                let _ = reply.send(false);
+                            }
+                        },
                         Err(e) => {
-                            log::warn!("could not carry the drag: {e:#}");
+                            log::warn!("{e}");
                             let _ = reply.send(false);
                         }
-                    },
-                    Err(e) => {
-                        log::warn!("{e}");
-                        let _ = reply.send(false);
                     }
-                },
+                }
                 Ok(Cmd::Grab(reply, _)) => {
                     let _ = reply.send(true);
                 }
@@ -369,14 +445,23 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
                             // together), so nothing of ours holds the mouse:
                             // take it straight back, even while the physical
                             // button is held (a drag going on over there).
-                            retake_pointer(&conn, root, (cx, cy))?;
-                            // Buttons let go meanwhile went past us: tell the engine.
-                            let mask = u16::from(conn.query_pointer(root)?.reply()?.mask);
-                            for b in buttons_down.iter().copied().filter(|b| (1..=3).contains(b) && mask & (0x80 << b) == 0).collect::<Vec<_>>() {
-                                buttons_down.remove(&b);
-                                if let Some(ev) = button_event(b as u32, false) {
-                                    let _ = tx.try_send(ev);
+                            if retake_pointer(&conn, root, (cx, cy))? {
+                                // Buttons let go meanwhile went past us: tell the engine.
+                                let mask = u16::from(conn.query_pointer(root)?.reply()?.mask);
+                                for b in buttons_down.iter().copied().filter(|b| (1..=3).contains(b) && mask & (0x80 << b) == 0).collect::<Vec<_>>() {
+                                    buttons_down.remove(&b);
+                                    if let Some(ev) = button_event(b as u32, false) {
+                                        let _ = tx.try_send(ev);
+                                    }
                                 }
+                            } else {
+                                // Couldn't retake the pointer grab: release cleanly so the engine recovers.
+                                log::warn!("could not retake X11 pointer grab after resume; releasing grab");
+                                let _ = conn.ungrab_keyboard(CURRENT_TIME);
+                                let _ = conn.xfixes_show_cursor(root);
+                                grabbed = false;
+                                key_pass = false;
+                                buttons_down.clear();
                             }
                         } else {
                             for _ in 0..20 {
@@ -395,13 +480,46 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
                         conn.flush()?;
                     }
                 }
+                Ok(Cmd::Reset) => {
+                    suspended = None;
+                    key_pass = false;
+                    buttons_down.clear();
+                    held.clear();
+                    let mut was_hidden = idle_hidden;
+                    idle_hidden = false;
+                    if let Some(c) = carry.take() {
+                        let _ = conn.destroy_window(c.shield);
+                        was_hidden = true;
+                    }
+                    if grabbed {
+                        if xi.is_empty() {
+                            let _ = conn.ungrab_keyboard(CURRENT_TIME);
+                            let _ = conn.ungrab_pointer(CURRENT_TIME);
+                        } else {
+                            xi_ungrab(&conn, &xi);
+                            xi.clear();
+                        }
+                        grabbed = false;
+                        was_hidden = true;
+                    }
+                    if was_hidden {
+                        let _ = conn.xfixes_show_cursor(root);
+                    }
+                    rect = refresh_root_rect(&conn, root, override_screen, rect);
+                    *screen_out.lock() = rect;
+                    (cx, cy) = rect.center();
+                    conn.flush()?;
+                    while conn.poll_for_event()?.is_some() {}
+                }
                 Ok(Cmd::Release(x, y)) => {
                     suspended = None;
                     key_pass = false;
                     buttons_down.clear();
+                    let mut show_cursor = idle_hidden;
+                    idle_hidden = false;
                     if let Some(c) = carry.take() {
                         let _ = conn.destroy_window(c.shield);
-                        conn.xfixes_show_cursor(root)?;
+                        show_cursor = true;
                     }
                     if grabbed {
                         if xi.is_empty() {
@@ -411,8 +529,11 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
                             xi_ungrab(&conn, &xi);
                             xi.clear();
                         }
-                        conn.xfixes_show_cursor(root)?;
+                        show_cursor = true;
                         grabbed = false;
+                    }
+                    if show_cursor {
+                        conn.xfixes_show_cursor(root)?;
                     }
                     conn.warp_pointer(NONE, root, 0, 0, 0, 0, x as i16, y as i16)?;
                     conn.flush()?;
@@ -481,6 +602,16 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
         }
 
         if !grabbed {
+            // Refresh desktop bounds every ~2s so monitor hotplugs/resizes are picked up.
+            if last_geo_check.elapsed() >= Duration::from_secs(2) {
+                last_geo_check = Instant::now();
+                let next_rect = refresh_root_rect(&conn, root, override_screen, rect);
+                if next_rect != rect {
+                    rect = next_rect;
+                    *screen_out.lock() = rect;
+                    (cx, cy) = rect.center();
+                }
+            }
             // Edge detection: poll the pointer ~250 times a second.
             let p = conn.query_pointer(root)?.reply()?;
             let pos = (p.root_x as i32, p.root_y as i32);
@@ -573,21 +704,27 @@ fn capture_loop(conn: RustConnection, root: Window, rect: Rect, tx: Sender<Input
 }
 
 /// Grab the mouse again (after letting our own input through) and park it.
-fn retake_pointer(conn: &RustConnection, root: Window, (cx, cy): (i32, i32)) -> Result<()> {
+/// Returns `true` if the grab succeeded.
+fn retake_pointer(conn: &RustConnection, root: Window, (cx, cy): (i32, i32)) -> Result<bool> {
     let mask = EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE;
+    let mut got = false;
     for _ in 0..40 {
         let r = conn.grab_pointer(false, root, mask, GrabMode::ASYNC, GrabMode::ASYNC, NONE, NONE, CURRENT_TIME)?.reply()?;
         if r.status == GrabStatus::SUCCESS {
+            got = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if !got {
+        return Ok(false);
     }
     conn.warp_pointer(NONE, root, 0, 0, 0, 0, cx as i16, cy as i16)?;
     conn.flush()?;
     // Our own injected motion isn't the user moving the mouse.
     let _ = conn.get_input_focus()?.reply();
     while conn.poll_for_event()?.is_some() {}
-    Ok(())
+    Ok(true)
 }
 
 fn button_event(detail: u32, down: bool) -> Option<InputEvent> {
@@ -703,6 +840,7 @@ fn send_delta(tx: &Sender<InputEvent>, dx: i32, dy: i32) {
 pub struct X11Injector {
     conn: RustConnection,
     root: Window,
+    override_screen: Option<Rect>,
     rect: Rect,
     wheel: WheelAccum,
 }
@@ -714,7 +852,7 @@ impl X11Injector {
         let s = &conn.setup().roots[n];
         let root = s.root;
         let rect = override_screen.unwrap_or(Rect { x: 0, y: 0, w: s.width_in_pixels as i32, h: s.height_in_pixels as i32 });
-        Ok(X11Injector { conn, root, rect, wheel: WheelAccum::default() })
+        Ok(X11Injector { conn, root, override_screen, rect, wheel: WheelAccum::default() })
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
@@ -771,6 +909,6 @@ impl Injector for X11Injector {
         Ok(())
     }
     fn screen(&self) -> Rect {
-        self.rect
+        refresh_root_rect(&self.conn, self.root, self.override_screen, self.rect)
     }
 }

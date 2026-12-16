@@ -135,12 +135,21 @@ impl Discovery {
             let stop = stop.clone();
             std::thread::Builder::new().name("discovery-tx".into()).spawn(move || {
                 let mut joined: HashSet<u32> = HashSet::new();
+                let mut ticks: u64 = 0;
                 while !stop.load(Ordering::Relaxed) {
+                    // Periodically re-verify IPv6 multicast memberships: after sleep/wake
+                    // or Wi-Fi reconnect an interface can bounce with the same index.
+                    if ticks > 0 && ticks.is_multiple_of(15) {
+                        joined.clear();
+                    }
+                    ticks = ticks.wrapping_add(1);
                     let mut targets: HashSet<Ipv4Addr> = HashSet::from([Ipv4Addr::BROADCAST]);
+                    let mut active_v6: HashSet<u32> = HashSet::new();
                     for (idx6, bcasts) in interfaces() {
                         targets.extend(bcasts);
                         if let (Some(idx), Some(s6)) = (idx6, v6.as_ref()) {
-                            // Join on interfaces that appeared since last time (cable plugged in).
+                            active_v6.insert(idx);
+                            // Join on interfaces that appeared (or bounced) since last time.
                             if joined.insert(idx) {
                                 if let Err(e) = s6.join_multicast_v6(&GROUP_V6, idx) {
                                     log::debug!("join multicast on if {idx}: {e}");
@@ -152,6 +161,7 @@ impl Discovery {
                             }
                         }
                     }
+                    joined.retain(|idx| active_v6.contains(idx));
                     for t in targets {
                         let _ = v4.send_to(&payload, SocketAddr::from((t, DISCOVERY_PORT)));
                     }

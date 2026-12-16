@@ -79,6 +79,14 @@ async function setPref(patch) {
 }
 
 $("openDock").addEventListener("click", () => invoke("dock_toggle"));
+$("resetInput").addEventListener("click", async () => {
+  try {
+    await invoke("reset_input");
+    await refresh();
+  } catch (e) {
+    showBanner(String(e));
+  }
+});
 
 // General | Look tabs (the selected background slides across).
 for (const [i, t] of [...document.querySelectorAll("#tabs button")].entries()) {

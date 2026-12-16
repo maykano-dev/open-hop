@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -59,10 +59,12 @@ const EDGE_PUSH: i32 = 20;
 
 /// Keyboard shortcuts OpenHop handles itself (even while the keyboard is in
 /// use on another screen): Ctrl+Alt+Shift+arrows jump to the next screen that
-/// way, Ctrl+Alt+Shift+L keeps the pointer on the screen it's on.
+/// way, Ctrl+Alt+Shift+Space (or L) keeps the pointer on the screen it's on,
+/// and Ctrl+Alt+Shift+R resets pointer/keyboard capture if anything gets stuck.
 enum Hotkey {
     Jump(Side),
     Pin,
+    Reset,
 }
 
 fn hotkey(held: &HashSet<u16>, key: u16) -> Option<Hotkey> {
@@ -75,7 +77,8 @@ fn hotkey(held: &HashSet<u16>, key: u16) -> Option<Hotkey> {
         0x50 => Some(Hotkey::Jump(Side::Left)),
         0x51 => Some(Hotkey::Jump(Side::Bottom)),
         0x52 => Some(Hotkey::Jump(Side::Top)),
-        0x0F => Some(Hotkey::Pin),
+        0x2C | 0x0F => Some(Hotkey::Pin),
+        0x15 => Some(Hotkey::Reset),
         _ => None,
     }
 }
@@ -198,6 +201,8 @@ enum Control {
     Jump(Side),
     /// Keep the pointer on the screen it's on (or let it move again).
     Pin,
+    /// Force-reset mouse/keyboard capture, grabs, and cursor visibility.
+    ResetInput,
     /// Send files to a computer ("*" = everyone).
     SendFiles {
         to: String,
@@ -433,6 +438,12 @@ impl Engine {
         let _ = self.ctl.send(Control::Pin);
     }
 
+    /// Force-reset mouse and keyboard capture, grabs, and cursor visibility
+    /// without restarting the app.
+    pub fn reset_input(&self) {
+        let _ = self.ctl.send(Control::ResetInput);
+    }
+
     /// Send files to computer `to` ("*" = every computer).
     pub fn send_files(&self, to: String, paths: Vec<String>) {
         let _ = self.ctl.send(Control::SendFiles { to, paths });
@@ -569,18 +580,59 @@ fn bind_v6_listener(port: u16) -> Option<TcpListener> {
     Some(s.into())
 }
 
+/// Process-wide capture backend, reused across engine restarts while alive
+/// and automatically replaced if the OS hook/capture thread ever dies.
+static SHARED_CAPTURE: Mutex<Option<(Arc<dyn Capture>, Receiver<InputEvent>)>> = Mutex::new(None);
+
 fn shared_capture(screen: Option<Rect>) -> Result<(Arc<dyn Capture>, Receiver<InputEvent>)> {
-    static CAPTURE: OnceLock<(Arc<dyn Capture>, Receiver<InputEvent>)> = OnceLock::new();
-    static INIT: Mutex<()> = Mutex::new(());
-    let _g = INIT.lock();
-    if let Some((c, rx)) = CAPTURE.get() {
-        while rx.try_recv().is_ok() {}
-        return Ok((c.clone(), rx.clone()));
+    let mut slot = SHARED_CAPTURE.lock();
+    if let Some((c, rx)) = slot.as_ref() {
+        if c.is_alive() {
+            while rx.try_recv().is_ok() {}
+            return Ok((c.clone(), rx.clone()));
+        }
+        log::warn!("previous input capture stopped; starting a fresh one");
+        *slot = None;
     }
     let (tx, rx) = crossbeam_channel::bounded(8192);
     let cap = platform::start_capture(tx, screen)?;
-    let _ = CAPTURE.set((cap.clone(), rx.clone()));
+    *slot = Some((cap.clone(), rx.clone()));
     Ok((cap, rx))
+}
+
+/// Coalesce consecutive queued pointer deltas (for 1000–8000 Hz gaming mice)
+/// or local moves so wire traffic and engine processing stay lean, without
+/// ever reordering clicks or keystrokes.
+fn coalesce_input(rx: &Receiver<InputEvent>, first: InputEvent) -> (InputEvent, Option<InputEvent>) {
+    match first {
+        InputEvent::Delta { mut dx, mut dy } => {
+            for _ in 0..64 {
+                match rx.try_recv() {
+                    Ok(InputEvent::Delta { dx: x, dy: y }) => {
+                        dx = dx.saturating_add(x);
+                        dy = dy.saturating_add(y);
+                    }
+                    Ok(other) => return (InputEvent::Delta { dx, dy }, Some(other)),
+                    Err(_) => break,
+                }
+            }
+            (InputEvent::Delta { dx, dy }, None)
+        }
+        InputEvent::LocalMove { mut x, mut y } => {
+            for _ in 0..64 {
+                match rx.try_recv() {
+                    Ok(InputEvent::LocalMove { x: nx, y: ny }) => {
+                        x = nx;
+                        y = ny;
+                    }
+                    Ok(other) => return (InputEvent::LocalMove { x, y }, Some(other)),
+                    Err(_) => break,
+                }
+            }
+            (InputEvent::LocalMove { x, y }, None)
+        }
+        other => (other, None),
+    }
 }
 
 /// Stand-in where this computer's keyboard and mouse can't be captured.
@@ -987,6 +1039,18 @@ struct Server {
     /// Whose keyboard and mouse are in use: None = this computer's own,
     /// Some(id) = that client's (any computer can drive the others).
     driver: Option<u64>,
+    /// When the current client driver started, and whether we have received
+    /// any input from it yet (detects silent grab failures on the client).
+    driver_since: Option<Instant>,
+    driver_got_ev: bool,
+    /// Whether this OS can capture local input (false on Wayland without X11).
+    can_capture: bool,
+    last_capture_retry: Instant,
+    last_screen: Rect,
+    /// Grace timestamps around grab/release so in-flight queued events aren't
+    /// mistaken for a lost OS grab.
+    entered_at: Instant,
+    released_at: Instant,
     /// Puts another computer's input on this screen.
     local_inj: Option<Box<dyn Injector>>,
     /// Keys and buttons held on this screen by another computer's devices.
@@ -1014,7 +1078,7 @@ struct Server {
 impl Server {
     fn run(
         ctx: Ctx,
-        (capture, input_rx): (Arc<dyn Capture>, Receiver<InputEvent>),
+        (capture, mut input_rx): (Arc<dyn Capture>, Receiver<InputEvent>),
         listener: TcpListener,
         listener6: Option<TcpListener>,
         ctl_rx: Receiver<Control>,
@@ -1025,7 +1089,7 @@ impl Server {
         if let Some(l6) = listener6 {
             acceptors.push(spawn_acceptor(l6, ctx.clone(), routes.clone(), net_tx, ctx.stop.clone())?);
         }
-        let (clip_set, clip_rx) = if ctx.cfg.clipboard_sync {
+        let (clip_set, mut clip_rx) = if ctx.cfg.clipboard_sync {
             let (s, r) = clipboard::start();
             (Some(s), r)
         } else {
@@ -1033,28 +1097,27 @@ impl Server {
         };
         let port = ctx.status.lock().port;
         ctx.set_message(format!("Waiting for other computers… (port {port})"));
+        let hub_cap = Arc::new(Mutex::new(capture.clone()));
         {
             let routes = routes.clone();
             let me = ctx.cfg.name.clone();
             ctx.hub.set_out(Some(Box::new(move |to: &str, ext: Ext| {
-                let bulk = matches!(ext, Ext::WinFrame { .. } | Ext::Windows { .. });
                 let msg = Msg::Ext { to: to.to_string(), from: me.clone(), ext };
                 let links: Vec<Link> = if to == "*" { routes.lock().values().cloned().collect() } else { routes.lock().get(to).cloned().into_iter().collect() };
                 for l in links {
-                    if bulk {
-                        l.send_bulk_wait(msg.clone());
-                    } else {
-                        l.send(msg.clone());
-                    }
+                    // Never block on bulk window frames/lists; dropping stale
+                    // frames is always better than stalling input or hub ticks.
+                    l.send(msg.clone());
                 }
             })));
             // Controlling this computer's windows from a live view elsewhere:
             // inject here, letting our own events past the capture.
             if let Ok(mut inj) = platform::create_injector(ctx.cfg.screen, "x11") {
-                let cap = capture.clone();
+                let cap_ref = hub_cap.clone();
                 let whole = capture.whole_clicks();
                 ctx.hub.set_injector(
                     Box::new(move |ops: &[platform::InjectOp]| {
+                        let cap = cap_ref.lock().clone();
                         let pointer = ops.iter().any(|o| !matches!(o, platform::InjectOp::Key(..)));
                         let was = cap.suspend(pointer);
                         for op in ops {
@@ -1069,6 +1132,11 @@ impl Server {
                 );
             }
         }
+        #[cfg(target_os = "linux")]
+        let can_capture = !platform::linux_is_wayland() || std::env::var_os("DISPLAY").is_some();
+        #[cfg(not(target_os = "linux"))]
+        let can_capture = true;
+        let initial_screen = capture.screen();
         let (ctx_screen, linux_backend) = (ctx.cfg.screen, ctx.cfg.linux_backend.clone());
         let mut s = Server {
             common: Common::new(ctx.clone(), clip_set),
@@ -1084,6 +1152,13 @@ impl Server {
             awake_said: Instant::now() - Duration::from_secs(60),
             key_pass: None,
             driver: None,
+            driver_since: None,
+            driver_got_ev: false,
+            can_capture,
+            last_capture_retry: Instant::now() - Duration::from_secs(60),
+            last_screen: initial_screen,
+            entered_at: Instant::now() - Duration::from_secs(60),
+            released_at: Instant::now() - Duration::from_secs(60),
             local_inj: platform::create_injector(ctx_screen, &linux_backend).map_err(|e| log::warn!("other computers can't use this screen: {e:#}")).ok(),
             local_keys: HashSet::new(),
             local_buttons: HashSet::new(),
@@ -1098,21 +1173,46 @@ impl Server {
             learning: vec![],
         };
         s.update_status();
-        s.ctx.hub.set_screen(s.capture.screen());
+        s.ctx.hub.set_screen(initial_screen);
         let pinger = tick(Duration::from_secs(3));
         let fast = tick(Duration::from_millis(100));
         let edge_tick = tick(Duration::from_millis(30));
         loop {
             select! {
-                recv(input_rx) -> ev => if let Ok(ev) = ev { s.on_input(ev) },
-                recv(net_rx) -> ev => if let Ok(ev) = ev { s.on_net(ev) },
-                recv(clip_rx) -> c => if let Ok(c) = c { s.on_local_clip(c) },
+                recv(input_rx) -> ev => match ev {
+                    Ok(ev) => {
+                        let (first, trailing) = coalesce_input(&input_rx, ev);
+                        s.on_input(first);
+                        if let Some(next) = trailing {
+                            s.on_input(next);
+                        }
+                    }
+                    Err(_) => {
+                        // A disconnected channel is always ready in select! — never spin.
+                        log::error!("server input capture channel disconnected; attempting recovery");
+                        input_rx = s.recover_capture(&hub_cap);
+                    }
+                },
+                recv(net_rx) -> ev => match ev {
+                    Ok(ev) => s.on_net(ev),
+                    Err(_) => break,
+                },
+                recv(clip_rx) -> c => match c {
+                    Ok(c) => s.on_local_clip(c),
+                    Err(_) => {
+                        log::warn!("clipboard watcher stopped; disabling local clipboard events");
+                        clip_rx = crossbeam_channel::never();
+                    }
+                },
                 recv(ctl_rx) -> c => match c {
                     Ok(Control::SetLayout(l)) => s.set_layout(l),
                     Ok(Control::Forget(d)) => s.forget(&d),
                     Ok(Control::Pair { .. }) | Ok(Control::PairAddr { .. }) => {}
                     Ok(Control::Jump(side)) => s.jump(side),
                     Ok(Control::Pin) => s.toggle_pin(),
+                    Ok(Control::ResetInput) => {
+                        s.reset_input(&hub_cap, &mut input_rx);
+                    }
                     Ok(Control::SendFiles { to, paths }) => {
                         if let Some(m) = s.common.send_files(&to, &paths) {
                             s.route_send(m, None);
@@ -1137,6 +1237,17 @@ impl Server {
                 },
                 recv(pinger) -> _ => {
                     s.broadcast(&Msg::Ping, None);
+                    // Detect monitor hotplug / resolution changes on the server too.
+                    let now_screen = s.capture.screen();
+                    if now_screen != s.last_screen {
+                        s.last_screen = now_screen;
+                        s.ctx.hub.set_screen(now_screen);
+                        s.ctx.status.lock().screen = Some(now_screen);
+                    }
+                    // Self-heal if the OS hook/capture thread died silently.
+                    if s.can_capture && !s.capture.is_alive() {
+                        input_rx = s.recover_capture(&hub_cap);
+                    }
                     s.update_status();
                     s.send_group(false);
                 }
@@ -1162,6 +1273,75 @@ impl Server {
             let _ = a.join();
         }
         Ok(())
+    }
+
+    /// Recover a dead capture backend (throttled so we never busy-loop if OS
+    /// permissions are missing).
+    fn recover_capture(&mut self, hub_cap: &Arc<Mutex<Arc<dyn Capture>>>) -> Receiver<InputEvent> {
+        if self.active.is_some() && self.driver.is_none() {
+            self.go_local(Side::Left, 0.5);
+        }
+        if !self.can_capture || self.last_capture_retry.elapsed() < Duration::from_secs(5) {
+            return crossbeam_channel::never();
+        }
+        self.last_capture_retry = Instant::now();
+        match shared_capture(self.ctx.cfg.screen) {
+            Ok((cap, rx)) => {
+                log::info!("server input capture recovered");
+                *hub_cap.lock() = cap.clone();
+                self.capture = cap;
+                self.last_screen = self.capture.screen();
+                self.ctx.hub.set_screen(self.last_screen);
+                self.ctx.status.lock().screen = Some(self.last_screen);
+                rx
+            }
+            Err(e) => {
+                log::warn!("server input capture recovery failed: {e:#}");
+                crossbeam_channel::never()
+            }
+        }
+    }
+
+    /// Force-reset every pointer/keyboard grab, driver state, and OS hook.
+    fn reset_state(&mut self) {
+        log::info!("resetting mouse and keyboard capture");
+        self.pinned = false;
+        self.edge_wait = None;
+        self.push = 0;
+        self.drag = None;
+        self.key_pass = None;
+        self.raw_keys.clear();
+        self.drive_keys.clear();
+        self.ctx.hub.lower_hidden();
+        if let Some(c) = self.driver.take() {
+            self.driver_since = None;
+            self.driver_got_ev = false;
+            self.send(c, Msg::DriveStop { x: -1, y: -1 });
+        }
+        self.release_local();
+        if let Some((a, _, _)) = self.active.take() {
+            if a != THIS {
+                self.release_held(a);
+                self.send(a, Msg::Leave);
+            }
+        }
+        self.held_keys.clear();
+        self.held_buttons.clear();
+        self.capture.reset();
+        let (cx, cy) = self.capture.screen().center();
+        self.released_at = Instant::now();
+        self.capture.release(cx, cy);
+        self.capture.idle_cursor(false);
+        self.update_status();
+        self.ctx.hub.notice_everywhere("Mouse & keyboard reset", "Pointer control is back on this screen.", "info");
+    }
+
+    fn reset_input(&mut self, hub_cap: &Arc<Mutex<Arc<dyn Capture>>>, input_rx: &mut Receiver<InputEvent>) {
+        self.reset_state();
+        if self.can_capture && !self.capture.is_alive() {
+            self.last_capture_retry = Instant::now() - Duration::from_secs(60);
+            *input_rx = self.recover_capture(hub_cap);
+        }
     }
 
     fn me(&self) -> String {
@@ -1269,6 +1449,8 @@ impl Server {
             if self.driver == Some(id) {
                 // Its keyboard and mouse were in use: this computer's take over.
                 self.driver = None;
+                self.driver_since = None;
+                self.driver_got_ev = false;
                 self.release_local();
                 if let Some((a, _, _)) = self.active.take() {
                     if a != THIS {
@@ -1304,8 +1486,20 @@ impl Server {
             }
             NetEvent::Connected { id, mut name, os, screen, addr, link, device } => {
                 // A reconnect from the same computer replaces the stale session
-                // (keeps its place in the arrangement).
-                if let Some(old) = self.peer_by_name(&name) {
+                // (keeps its place in the arrangement even if its IP changed
+                // between Wi-Fi, Ethernet, IPv6 link-local, or DHCP).
+                let stale_by_device = device.as_deref().and_then(|d| {
+                    self.peers.iter().find(|(_, p)| p.device.as_deref() == Some(d)).map(|(&pid, _)| pid)
+                });
+                if let Some(old) = stale_by_device {
+                    let old_name = self.peers[&old].name.clone();
+                    log::info!("{old_name} reconnected from {addr}; replacing its previous connection");
+                    let was_active = matches!(self.active, Some((a, _, _)) if a == old);
+                    self.drop_peer(old);
+                    if was_active {
+                        log::info!("cursor returned to this computer");
+                    }
+                } else if let Some(old) = self.peer_by_name(&name) {
                     if self.peers[&old].addr.ip() == addr.ip() {
                         log::info!("{name} reconnected; replacing its previous connection");
                         let was_active = matches!(self.active, Some((a, _, _)) if a == old);
@@ -1328,11 +1522,15 @@ impl Server {
                 self.ctx.save_config();
                 self.routes.lock().insert(name.clone(), link.clone());
                 {
-                    let l = link.clone();
                     let to = name.clone();
+                    let init_msgs = std::cell::RefCell::new(Vec::new());
                     self.ctx.hub.peer_joined(&name, |from, ext| {
-                        l.send_bulk_wait(Msg::Ext { to: to.clone(), from: from.to_string(), ext });
+                        init_msgs.borrow_mut().push(Msg::Ext { to: to.clone(), from: from.to_string(), ext });
                     });
+                    let init_msgs = init_msgs.into_inner();
+                    if !init_msgs.is_empty() {
+                        send_bulk_async(link.clone(), init_msgs);
+                    }
                 }
                 self.peers.insert(id, Peer { name, device, os, screen, addr, link });
                 self.send_group(true);
@@ -1393,12 +1591,37 @@ impl Server {
             }
             Msg::Ping => self.send(id, Msg::Pong),
             Msg::EdgeHit { side, frac } => self.on_edge_hit(id, side, frac),
+            Msg::DriveStop { .. } => {
+                // The driving client failed to grab or lost its OS grab: roll back cleanly.
+                if self.driver == Some(id) {
+                    log::warn!("{from} relinquished driving control; resetting pointer state");
+                    self.driver = None;
+                    self.driver_since = None;
+                    self.driver_got_ev = false;
+                    self.release_local();
+                    if let Some((a, _, _)) = self.active.take() {
+                        if a != THIS {
+                            self.release_held(a);
+                            self.send(a, Msg::Leave);
+                        }
+                    }
+                    self.capture.idle_cursor(false);
+                    self.update_status();
+                }
+            }
             Msg::Drive(ev) => {
                 if self.driver == Some(id) {
+                    self.driver_got_ev = true;
                     self.on_drive(id, ev);
                 }
             }
             Msg::LocalPos { x, y } => {
+                // If this client was supposed to be grabbed/driving yet its own
+                // mouse moved locally, its OS dropped the grab: recover cleanly.
+                if self.driver == Some(id) {
+                    log::warn!("{from}'s mouse moved locally while driving; stopping driver");
+                    self.stop_driver(id);
+                }
                 // Its own mouse moved the pointer while we were showing it there.
                 if let Some((a, _, _)) = self.active {
                     if a == id {
@@ -1617,6 +1840,38 @@ impl Server {
                 }
                 self.send(id, Msg::Key { key, down });
             }
+            (InputEvent::LocalMove { x, y }, Some((id, _, _))) if self.driver.is_none() => {
+                // If the OS dropped our pointer grab behind our back (lock screen,
+                // UAC prompt, screensaver, X11 grab loss), recover to local instead
+                // of silently swallowing every move forever.
+                if self.entered_at.elapsed() >= Duration::from_millis(500) {
+                    log::warn!("local mouse moved while active on peer; OS dropped grab — returning cursor locally");
+                    self.key_pass = None;
+                    self.capture.keyboard_passthrough(false);
+                    self.ctx.hub.lower_hidden();
+                    self.active = None;
+                    if id != THIS {
+                        self.release_held(id);
+                        self.send(id, Msg::Leave);
+                    }
+                    self.released_at = Instant::now();
+                    self.capture.release(x, y);
+                    self.capture.idle_cursor(false);
+                    self.update_status();
+                    self.last_local = (x, y);
+                }
+            }
+            (InputEvent::Delta { .. }, None) => {
+                // Capture stayed grabbed after we went local: release immediately so
+                // the user's pointer is never trapped.
+                if self.released_at.elapsed() >= Duration::from_millis(500) {
+                    log::warn!("unexpected relative delta while ungrabbed; forcing pointer release");
+                    let (cx, cy) = self.capture.screen().center();
+                    self.released_at = Instant::now();
+                    self.capture.release(cx, cy);
+                    self.capture.idle_cursor(false);
+                }
+            }
             _ => {}
         }
     }
@@ -1668,6 +1923,7 @@ impl Server {
         let Some(p) = self.peers.get(&id) else { return };
         let (x, y) = entry_point(p.screen.w, p.screen.h, exit_side, frac, 1);
         log::debug!("cursor -> {} at ({x},{y})", p.name);
+        self.entered_at = Instant::now();
         self.active = Some((id, x, y));
         self.send(id, Msg::Enter { x, y });
         self.update_status();
@@ -1675,6 +1931,7 @@ impl Server {
 
     fn go_local(&mut self, exit_side: Side, frac: f64) {
         self.key_pass = None;
+        self.capture.keyboard_passthrough(false);
         self.ctx.hub.lower_hidden();
         if let Some((old, _, _)) = self.active.take() {
             self.release_held(old);
@@ -1683,6 +1940,7 @@ impl Server {
         let r = self.capture.screen();
         let (x, y) = entry_point(r.w, r.h, exit_side, frac, 3);
         log::debug!("cursor -> local at ({x},{y})");
+        self.released_at = Instant::now();
         self.capture.release(r.x + x, r.y + y);
         if let Some(req) = self.common.arrived() {
             if let Msg::FileRequest { origin, .. } = &req {
@@ -1699,13 +1957,14 @@ impl Server {
         match h {
             Hotkey::Jump(side) => self.jump(side),
             Hotkey::Pin => self.toggle_pin(),
+            Hotkey::Reset => self.reset_state(),
         }
     }
 
     fn toggle_pin(&mut self) {
         self.pinned = !self.pinned;
         let (t, b) = if self.pinned {
-            ("Pointer stays on this screen", "Press Ctrl+Alt+Shift+L to let it move between screens again.")
+            ("Pointer stays on this screen", "Press Ctrl+Alt+Shift+Space to let it move between screens again.")
         } else {
             ("Pointer moves between screens again", "")
         };
@@ -1891,6 +2150,8 @@ impl Server {
         // (-1, -1): its pointer isn't coming home, it just stays hidden there.
         self.send(c, Msg::DriveStop { x: -1, y: -1 });
         self.driver = None;
+        self.driver_since = None;
+        self.driver_got_ev = false;
         self.release_local();
         if let Some((a, _, _)) = self.active.take() {
             if a != THIS {
@@ -1907,7 +2168,14 @@ impl Server {
     fn on_edge_hit(&mut self, c: u64, side: Side, frac: f64) {
         let Some(cname) = self.peers.get(&c).map(|p| p.name.clone()) else { return };
         if self.driver == Some(c) {
-            return;
+            // If we never got any Drive input after DriveStart (e.g. an older
+            // client whose grab failed silently), clear the stale driver state
+            // so the user isn't permanently locked out of edge crossing.
+            if self.driver_got_ev || self.driver_since.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) {
+                return;
+            }
+            log::warn!("{cname} hit edge again with no Drive input after DriveStart; clearing stale driver state");
+            self.stop_driver(c);
         }
         // Arranging the screens: this tells where the next computer is.
         if !self.learning.is_empty() {
@@ -1948,6 +2216,8 @@ impl Server {
                 let (cw, ch) = self.peers.get(&c).map(|p| (p.screen.w, p.screen.h)).unwrap_or((0, 0));
                 self.send(c, Msg::DriveStop { x: cw / 2, y: ch / 2 });
                 self.driver = None;
+                self.driver_since = None;
+                self.driver_got_ev = false;
                 self.update_status();
             }
             return;
@@ -1976,12 +2246,15 @@ impl Server {
                     self.key_pass = None;
                     // Its own warp isn't the user moving this mouse.
                     self.injected.add((px, py));
+                    self.released_at = Instant::now();
                     self.capture.release(px, py);
                 }
             }
         }
         log::debug!("{cname}'s keyboard and mouse now drive ({target})");
         self.driver = Some(c);
+        self.driver_since = Some(Instant::now());
+        self.driver_got_ev = false;
         match to_peer.flatten() {
             None => {
                 self.capture.idle_cursor(false);
@@ -2029,6 +2302,8 @@ impl Server {
             let (x, y) = entry_point(cw, ch, side, frac, 3);
             self.send(c, Msg::DriveStop { x, y });
             self.driver = None;
+            self.driver_since = None;
+            self.driver_got_ev = false;
             self.active = None;
             self.update_status();
             return true;
@@ -2455,15 +2730,12 @@ fn accept_peer(mut stream: TcpStream, ctx: &Ctx, id: u64, net_tx: Sender<NetEven
 
 /// Server reader thread: deliver an [`Ext`] here, to one computer, or to all.
 fn route_ext(hub: &Arc<Hub>, me: &str, from: &str, to: &str, ext: Ext, routes: &Routes) {
-    let bulk = matches!(ext, Ext::WinFrame { .. } | Ext::Windows { .. });
     let forward = |name: &str, ext: Ext| {
         if let Some(l) = routes.lock().get(name).cloned() {
             let m = Msg::Ext { to: to.to_string(), from: from.to_string(), ext };
-            if bulk {
-                l.send_bulk_wait(m);
-            } else {
-                l.send(m);
-            }
+            // Never block a peer's reader thread on bulk window frames/lists;
+            // blocking here stalls Drive/Pong messages from `from`.
+            l.send(m);
         }
     };
     if to == me {
@@ -2491,7 +2763,10 @@ fn route_or_handle(m: Msg, me: &str, inbox: &Inbox, routes: &Routes, emit: impl 
                     }
                 }
             } else if let Some(l) = routes.lock().get(&dest).cloned() {
-                l.send_bulk_wait(Msg::FileData { offer, dest, index, data });
+                // Bounded wait so a stalled destination can't freeze the sender's reader thread.
+                if !l.send_bulk_timeout(Msg::FileData { offer, dest, index, data }, Duration::from_secs(2)) {
+                    log::warn!("dropping file relay chunk to stalled peer");
+                }
             }
             true
         }
@@ -2501,7 +2776,7 @@ fn route_or_handle(m: Msg, me: &str, inbox: &Inbox, routes: &Routes, emit: impl 
                     return emit(NetEvent::Finished(f));
                 }
             } else if let Some(l) = routes.lock().get(&dest).cloned() {
-                l.send_bulk_wait(Msg::FileEnd { offer, dest, error });
+                let _ = l.send_bulk_timeout(Msg::FileEnd { offer, dest, error }, Duration::from_secs(2));
             }
             true
         }
@@ -2560,9 +2835,15 @@ struct Client {
     cap_rx: Receiver<InputEvent>,
     /// This computer's keyboard and mouse are driving another screen.
     driving: bool,
+    /// Grace timestamps around grab/release so queued events aren't mistaken
+    /// for a lost OS grab.
+    driving_since: Instant,
+    released_at: Instant,
+    can_capture: bool,
+    last_capture_retry: Instant,
     /// Where the server put the pointer lately.
     placed: Placed,
-    /// The pointer stays on this screen (Ctrl+Alt+Shift+L).
+    /// The pointer stays on this screen (Ctrl+Alt+Shift+Space).
     pinned: bool,
     /// Resting against the screen edge since.
     edge_wait: Option<(Side, Instant)>,
@@ -2599,7 +2880,7 @@ enum SessionEnd {
 
 impl Client {
     fn run(ctx: Ctx, injector: Box<dyn Injector>, ctl_rx: Receiver<Control>) -> Result<()> {
-        let (clip_set, clip_rx) = if ctx.cfg.clipboard_sync {
+        let (clip_set, mut clip_rx) = if ctx.cfg.clipboard_sync {
             let (s, r) = clipboard::start();
             (Some(s), r)
         } else {
@@ -2617,6 +2898,12 @@ impl Client {
                 false,
             );
         }
+        // This computer's keyboard and mouse can drive the others too
+        // (not on Wayland, which doesn't allow capturing them).
+        #[cfg(target_os = "linux")]
+        let can_capture = !platform::linux_is_wayland();
+        #[cfg(not(target_os = "linux"))]
+        let can_capture = true;
         let mut c = Client {
             common: Common::new(ctx.clone(), clip_set),
             ctx,
@@ -2630,6 +2917,10 @@ impl Client {
             capture: None,
             cap_rx: crossbeam_channel::never(),
             driving: false,
+            driving_since: Instant::now() - Duration::from_secs(60),
+            released_at: Instant::now() - Duration::from_secs(60),
+            can_capture,
+            last_capture_retry: Instant::now() - Duration::from_secs(60),
             placed: Placed::default(),
             pinned: false,
             edge_wait: None,
@@ -2637,12 +2928,6 @@ impl Client {
             edge_sent: Instant::now(),
             pos_sent: Instant::now(),
         };
-        // This computer's keyboard and mouse can drive the others too
-        // (not on Wayland, which doesn't allow capturing them).
-        #[cfg(target_os = "linux")]
-        let can_capture = !platform::linux_is_wayland();
-        #[cfg(not(target_os = "linux"))]
-        let can_capture = true;
         match if can_capture { shared_capture(c.ctx.cfg.screen) } else { Err(anyhow!("Wayland")) } {
             Ok((cap, rx)) => {
                 c.capture = Some(cap);
@@ -2671,6 +2956,10 @@ impl Client {
                     Ok(Control::Pair { device, code }) => pending_pair = Some((PairWith::Device(device), code)),
                     Ok(Control::PairAddr { addr, code }) => pending_pair = Some((PairWith::Addr(addr), code)),
                     Ok(Control::Forget(d)) => c.forget(&d),
+                    Ok(Control::ResetInput) => {
+                        let screen = c.injector.screen();
+                        c.reset_input(screen, None);
+                    }
                     _ => {}
                 }
                 continue;
@@ -2683,7 +2972,7 @@ impl Client {
                 st.pair_error = None;
                 st.message = if pairing.is_some() { format!("Pairing with {label}…") } else { format!("Connecting to {label}…") };
             }
-            match c.session(t, &ctl_rx, &clip_rx) {
+            match c.session(t, &ctl_rx, &mut clip_rx) {
                 Ok(SessionEnd::Stop) => break,
                 Ok(SessionEnd::Pair(d, code)) => pending_pair = Some((d, code)),
                 Ok(SessionEnd::Forgot) => {}
@@ -2699,6 +2988,8 @@ impl Client {
                     last_failed.insert(addr, Instant::now());
                     c.release_all();
                     c.here = false;
+                    c.driving = false;
+                    c.edge_wait = None;
                     {
                         let mut st = c.ctx.status.lock();
                         st.peers.clear();
@@ -2709,6 +3000,10 @@ impl Client {
                         Ok(Control::Pair { device, code }) => pending_pair = Some((PairWith::Device(device), code)),
                         Ok(Control::PairAddr { addr, code }) => pending_pair = Some((PairWith::Addr(addr), code)),
                         Ok(Control::Forget(d)) => c.forget(&d),
+                        Ok(Control::ResetInput) => {
+                            let screen = c.injector.screen();
+                            c.reset_input(screen, None);
+                        }
                         _ => {}
                     }
                 }
@@ -2741,13 +3036,18 @@ impl Client {
 
     fn pick_server(&self, failed: &HashMap<SocketAddr, Instant>) -> Option<Target> {
         let me = self.ctx.cfg.device_id.clone();
+        let recently_failed = |a: &SocketAddr| failed.get(a).map(|t| t.elapsed() < Duration::from_secs(10)).unwrap_or(false);
         // 1. The server we're paired with (by its device id).
         if let Some(dev) = self.ctx.cfg.server_device.clone() {
             if let Some(key) = self.ctx.cfg.trusted.get(&dev).and_then(|t| crate::config::hex_key(&t.key)) {
                 let name = self.ctx.cfg.trusted[&dev].name.clone();
-                let found = match self.manual_addr() {
-                    Some((addr, _)) => Some(addr),
-                    None => self.ctx.discovery.servers().into_iter().find(|s| s.device == dev).map(|s| s.addr),
+                let discovered = self.ctx.discovery.servers().into_iter().find(|s| s.device == dev).map(|s| s.addr);
+                // Prefer manual_addr unless it recently failed and discovery has a live address
+                // (handles the server changing IP or port on restart).
+                let found = match (self.manual_addr(), discovered) {
+                    (Some((addr, _)), Some(disc)) if recently_failed(&addr) && disc != addr => Some(disc),
+                    (Some((addr, _)), _) => Some(addr),
+                    (None, disc) => disc,
                 };
                 return found.map(|addr| Target { addr, label: name, auth: crate::net::Auth::Key { device: me }, psk: key, pairing: None });
             }
@@ -2758,16 +3058,19 @@ impl Client {
         }
         let psk = derive_psk(&self.ctx.cfg.passphrase);
         if let Some((addr, label)) = self.manual_addr() {
-            return Some(Target { addr, label, auth: crate::net::Auth::Passphrase, psk, pairing: None });
+            if !recently_failed(&addr) {
+                return Some(Target { addr, label, auth: crate::net::Auth::Passphrase, psk, pairing: None });
+            }
         }
-        let recently_failed = |a: &SocketAddr| failed.get(a).map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false);
+        let recently_failed_5s = |a: &SocketAddr| failed.get(a).map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false);
         self.ctx
             .discovery
             .servers()
             .into_iter()
             .filter(|s| self.ctx.cfg.server_name.as_ref().map(|n| n == &s.name).unwrap_or(true))
-            .find(|s| !recently_failed(&s.addr))
+            .find(|s| !recently_failed_5s(&s.addr))
             .map(|s| Target { addr: s.addr, label: s.name, auth: crate::net::Auth::Passphrase, psk, pairing: None })
+            .or_else(|| self.manual_addr().map(|(addr, label)| Target { addr, label, auth: crate::net::Auth::Passphrase, psk, pairing: None }))
     }
 
     fn pair_target(&mut self, with: &PairWith, code: &str) -> Option<Target> {
@@ -2804,7 +3107,7 @@ impl Client {
         }
     }
 
-    fn session(&mut self, t: Target, ctl_rx: &Receiver<Control>, clip_rx: &Receiver<ClipData>) -> Result<SessionEnd> {
+    fn session(&mut self, t: Target, ctl_rx: &Receiver<Control>, clip_rx: &mut Receiver<ClipData>) -> Result<SessionEnd> {
         let (addr, label) = (t.addr, t.label.as_str());
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).context("could not connect")?;
         let local_ip = stream.local_addr().ok().map(|a| a.ip());
@@ -2850,13 +3153,9 @@ impl Client {
             let l = link.clone();
             let me = self.ctx.cfg.name.clone();
             self.ctx.hub.set_out(Some(Box::new(move |to: &str, ext: Ext| {
-                let bulk = matches!(ext, Ext::WinFrame { .. } | Ext::Windows { .. });
                 let m = Msg::Ext { to: to.to_string(), from: me.clone(), ext };
-                if bulk {
-                    l.send_bulk_wait(m);
-                } else {
-                    l.send(m);
-                }
+                // Non-blocking: never stall hub or input behind bulk window frames.
+                l.send(m);
             })));
         }
         {
@@ -2906,15 +3205,21 @@ impl Client {
                     Ok(ClientEvent::Lost(e)) => break Err(e),
                     Err(_) => break Err(anyhow!("connection lost")),
                 },
-                recv(clip_rx) -> c => if let Ok(c) = c {
-                    self.ctx.hub.clip_seen(&self.ctx.cfg.name, &c);
-                    match c {
-                        ClipData::Files(paths) => {
-                            if let Some(offer) = self.common.offer_local_files(&paths, OfferKind::Clipboard) {
-                                link.send(offer);
+                recv(clip_rx) -> c => match c {
+                    Ok(c) => {
+                        self.ctx.hub.clip_seen(&self.ctx.cfg.name, &c);
+                        match c {
+                            ClipData::Files(paths) => {
+                                if let Some(offer) = self.common.offer_local_files(&paths, OfferKind::Clipboard) {
+                                    link.send(offer);
+                                }
                             }
+                            data => send_bulk_async(link.clone(), clip_messages(&self.ctx.cfg.name, data)),
                         }
-                        data => send_bulk_async(link.clone(), clip_messages(&self.ctx.cfg.name, data)),
+                    }
+                    Err(_) => {
+                        log::warn!("clipboard watcher stopped; disabling local clipboard events");
+                        *clip_rx = crossbeam_channel::never();
                     }
                 },
                 recv(ctl_rx) -> c => match c {
@@ -2937,6 +3242,9 @@ impl Client {
                         self.pinned = !self.pinned;
                         let t = if self.pinned { "Pointer stays on this screen" } else { "Pointer moves between screens again" };
                         self.ctx.hub.notice_everywhere(t, "", "pin");
+                    }
+                    Ok(Control::ResetInput) => {
+                        self.reset_input(screen, Some(&link));
                     }
                     Ok(Control::SetLayout(l)) => {
                         // The arrangement is kept by the hub: change it there.
@@ -2968,7 +3276,23 @@ impl Client {
                         link.send(Msg::Learn { names });
                     }
                 },
-                recv(self.cap_rx) -> ev => if let Ok(ev) = ev { self.on_local_input(ev, screen, &link) },
+                recv(self.cap_rx) -> ev => match ev {
+                    Ok(ev) => {
+                        let (first, trailing) = coalesce_input(&self.cap_rx, ev);
+                        self.on_local_input(first, screen, &link);
+                        if let Some(next) = trailing {
+                            self.on_local_input(next, screen, &link);
+                        }
+                    }
+                    Err(_) => {
+                        log::error!("client input capture channel disconnected; attempting recovery");
+                        if self.driving {
+                            self.driving = false;
+                            link.send(Msg::DriveStop { x: -1, y: -1 });
+                        }
+                        self.recover_capture();
+                    }
+                },
                 recv(awake) -> _ => {
                     if self.here && self.last_input.elapsed() < Duration::from_secs(30) {
                         link.send(Msg::Ping);
@@ -2999,6 +3323,9 @@ impl Client {
                         self.ctx.hub.set_screen(now);
                         self.ctx.status.lock().screen = Some(now);
                         link.send(Msg::Screen(now));
+                    }
+                    if self.can_capture && self.capture.as_ref().map(|c| !c.is_alive()).unwrap_or(true) {
+                        self.recover_capture();
                     }
                 },
             }
@@ -3061,14 +3388,18 @@ impl Client {
             }
             Msg::DriveStart => {
                 // This computer's keyboard and mouse now drive another screen.
-                if let Some(cap) = &self.capture {
-                    if cap.grab() {
-                        self.driving = true;
-                        self.here = false;
-                        self.ctx.hub.set_pointer_here(false);
-                        self.release_all();
-                        self.ctx.status.lock().active.clear();
-                    }
+                let grabbed = self.capture.as_ref().map(|cap| cap.grab()).unwrap_or(false);
+                if grabbed {
+                    self.driving = true;
+                    self.driving_since = Instant::now();
+                    self.here = false;
+                    self.ctx.hub.set_pointer_here(false);
+                    self.release_all();
+                    self.ctx.status.lock().active.clear();
+                } else {
+                    // Tell the server grab failed so it doesn't stay wedged with driver = Some(us).
+                    log::warn!("couldn't capture local mouse/keyboard for DriveStart; notifying server");
+                    link.send(Msg::DriveStop { x: -1, y: -1 });
                 }
                 Ok(())
             }
@@ -3077,6 +3408,7 @@ impl Client {
                 let home = x >= 0 && y >= 0;
                 if self.driving {
                     self.driving = false;
+                    self.released_at = Instant::now();
                     if let Some(cap) = &self.capture {
                         if home {
                             cap.release(screen.x + x, screen.y + y);
@@ -3234,7 +3566,19 @@ impl Client {
         match ev {
             InputEvent::LocalMove { x, y } => {
                 if self.driving {
-                    return;
+                    // Ignore stale queued LocalMove right after grab(); if it keeps
+                    // arriving, the OS dropped our grab behind our back — recover.
+                    if self.driving_since.elapsed() < Duration::from_millis(500) {
+                        return;
+                    }
+                    log::warn!("local mouse moved while driving; OS dropped grab — relinquishing driver");
+                    self.driving = false;
+                    self.released_at = Instant::now();
+                    if let Some(cap) = &self.capture {
+                        cap.release(x, y);
+                        cap.idle_cursor(false);
+                    }
+                    link.send(Msg::DriveStop { x: -1, y: -1 });
                 }
                 // Where the server just put the pointer: not the user's own move.
                 if self.here && self.placed.ours((x, y)) {
@@ -3272,6 +3616,17 @@ impl Client {
                     None => self.edge_wait = None,
                 }
             }
+            InputEvent::Delta { .. } if !self.driving => {
+                if self.released_at.elapsed() >= Duration::from_millis(500) {
+                    log::warn!("unexpected relative delta while not driving; forcing pointer release");
+                    self.released_at = Instant::now();
+                    if let Some(cap) = &self.capture {
+                        let (cx, cy) = screen.center();
+                        cap.release(cx, cy);
+                        cap.idle_cursor(false);
+                    }
+                }
+            }
             _ if !self.driving => {}
             InputEvent::Delta { dx, dy } => {
                 link.send(Msg::Drive(DriveEv::Delta { dx, dy }));
@@ -3286,6 +3641,53 @@ impl Client {
                 link.send(Msg::Drive(DriveEv::Key { key, down }));
             }
         }
+    }
+
+    fn recover_capture(&mut self) {
+        self.cap_rx = crossbeam_channel::never();
+        if !self.can_capture || self.last_capture_retry.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.last_capture_retry = Instant::now();
+        match shared_capture(self.ctx.cfg.screen) {
+            Ok((cap, rx)) => {
+                log::info!("client input capture recovered");
+                self.capture = Some(cap);
+                self.cap_rx = rx;
+            }
+            Err(e) => {
+                log::warn!("client input capture recovery failed: {e:#}");
+                self.capture = None;
+            }
+        }
+    }
+
+    fn reset_input(&mut self, screen: Rect, link: Option<&Link>) {
+        log::info!("resetting client mouse and keyboard capture");
+        self.pinned = false;
+        self.edge_wait = None;
+        self.release_all();
+        if self.driving {
+            self.driving = false;
+            if let Some(l) = link {
+                l.send(Msg::DriveStop { x: -1, y: -1 });
+            }
+        }
+        self.released_at = Instant::now();
+        if let Some(cap) = &self.capture {
+            cap.reset();
+            let (cx, cy) = screen.center();
+            cap.release(cx, cy);
+            cap.idle_cursor(false);
+            if !cap.is_alive() {
+                self.last_capture_retry = Instant::now() - Duration::from_secs(60);
+                self.recover_capture();
+            }
+        } else if self.can_capture {
+            self.last_capture_retry = Instant::now() - Duration::from_secs(60);
+            self.recover_capture();
+        }
+        self.ctx.hub.notice_everywhere("Mouse & keyboard reset", "Pointer control has been reset.", "info");
     }
 
     fn release_all(&mut self) {
@@ -3345,5 +3747,44 @@ mod tests {
         }
         assert_eq!(out, Some(("pc".to_string(), ClipData::Png(img))));
         assert_eq!(clip_messages("pc", ClipData::Text("hi".into())).len(), 1);
+    }
+
+    #[test]
+    fn coalesces_high_rate_mouse_deltas_without_reordering_clicks() {
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        tx.send(InputEvent::Delta { dx: 2, dy: -1 }).unwrap();
+        tx.send(InputEvent::Delta { dx: 3, dy: 4 }).unwrap();
+        tx.send(InputEvent::Button { button: MouseButton::Left, down: true }).unwrap();
+        tx.send(InputEvent::Delta { dx: 10, dy: 10 }).unwrap();
+
+        let first = rx.recv().unwrap();
+        let (coalesced, trailing) = coalesce_input(&rx, first);
+        assert_eq!(coalesced, InputEvent::Delta { dx: 5, dy: 3 });
+        assert_eq!(trailing, Some(InputEvent::Button { button: MouseButton::Left, down: true }));
+        // The delta after the click remains queued in order.
+        assert_eq!(rx.recv().unwrap(), InputEvent::Delta { dx: 10, dy: 10 });
+    }
+
+    #[test]
+    fn coalesces_local_moves_to_latest_position() {
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        tx.send(InputEvent::LocalMove { x: 10, y: 20 }).unwrap();
+        tx.send(InputEvent::LocalMove { x: 15, y: 25 }).unwrap();
+        tx.send(InputEvent::LocalMove { x: 100, y: 200 }).unwrap();
+
+        let first = rx.recv().unwrap();
+        let (coalesced, trailing) = coalesce_input(&rx, first);
+        assert_eq!(coalesced, InputEvent::LocalMove { x: 100, y: 200 });
+        assert_eq!(trailing, None);
+    }
+
+    #[test]
+    fn hotkeys_cover_pin_reset_and_jump() {
+        let mods: HashSet<u16> = [0xE0, 0xE2, 0xE1].into_iter().collect();
+        assert!(matches!(hotkey(&mods, 0x2C), Some(Hotkey::Pin)));
+        assert!(matches!(hotkey(&mods, 0x0F), Some(Hotkey::Pin)));
+        assert!(matches!(hotkey(&mods, 0x15), Some(Hotkey::Reset)));
+        assert!(matches!(hotkey(&mods, 0x4F), Some(Hotkey::Jump(Side::Right))));
+        assert!(hotkey(&HashSet::new(), 0x2C).is_none());
     }
 }

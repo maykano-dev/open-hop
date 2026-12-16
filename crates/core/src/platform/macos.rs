@@ -23,8 +23,8 @@ use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -35,6 +35,7 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn _CGSDefaultConnection() -> i32;
@@ -76,14 +77,32 @@ pub fn desktop_bounds() -> Rect {
     Rect { x: x0 as i32, y: y0 as i32, w: (x1 - x0) as i32, h: (y1 - y0) as i32 }
 }
 
-static TX: OnceLock<Sender<InputEvent>> = OnceLock::new();
+static TX: parking_lot::RwLock<Option<Sender<InputEvent>>> = parking_lot::RwLock::new(None);
+static ALIVE: AtomicBool = AtomicBool::new(false);
 static GRABBED: AtomicBool = AtomicBool::new(false);
 static TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static TAP_LOOP: Mutex<Option<CFRunLoop>> = Mutex::new(None);
 static HELD_MODS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+/// Single balanced cursor-hide state (CGDisplayHideCursor is reference-counted).
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 fn send(ev: InputEvent) {
-    if let Some(tx) = TX.get() {
-        let _ = tx.try_send(ev);
+    if let Some(guard) = TX.try_read() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.try_send(ev);
+        }
+    }
+}
+
+fn sync_cursor_hidden(hidden: bool) {
+    if CURSOR_HIDDEN.swap(hidden, Ordering::SeqCst) != hidden {
+        set_cursor_hidden(hidden);
+    }
+}
+
+fn restart_event_tap() {
+    if let Some(rl) = TAP_LOOP.lock().as_ref() {
+        rl.stop();
     }
 }
 
@@ -114,9 +133,16 @@ fn tap_callback(etype: CGEventType, event: &CGEvent) -> CallbackResult {
     }
     match etype {
         TapDisabledByTimeout | TapDisabledByUserInput => {
+            log::warn!("macOS event tap disabled ({etype:?}); re-enabling");
             let port = TAP_PORT.load(Ordering::SeqCst);
             if !port.is_null() {
-                unsafe { CGEventTapEnable(port as CFMachPortRef, true) };
+                unsafe {
+                    CGEventTapEnable(port as CFMachPortRef, true);
+                    if !CGEventTapIsEnabled(port as CFMachPortRef) {
+                        log::warn!("macOS event tap could not be re-enabled; recreating tap");
+                        restart_event_tap();
+                    }
+                }
             }
             CallbackResult::Keep
         }
@@ -133,7 +159,7 @@ fn tap_callback(etype: CGEventType, event: &CGEvent) -> CallbackResult {
                 let ours = event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID) == std::process::id() as i64;
                 if !ours {
                     if IDLE_HIDDEN.swap(false, Ordering::SeqCst) {
-                        set_cursor_hidden(false);
+                        sync_cursor_hidden(false);
                     }
                     let p = event.location();
                     send(InputEvent::LocalMove { x: p.x.round() as i32, y: p.y.round() as i32 });
@@ -203,8 +229,31 @@ fn set_cursor_hidden(hidden: bool) {
     let _ = if hidden { d.hide_cursor() } else { d.show_cursor() };
 }
 
-pub struct MacCapture {
-    hidden: AtomicBool,
+pub struct MacCapture;
+
+fn start_watchdog() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("mac-tap-watchdog".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if !ALIVE.load(Ordering::Relaxed) {
+                continue;
+            }
+            let port = TAP_PORT.load(Ordering::SeqCst);
+            if port.is_null() {
+                continue;
+            }
+            let enabled = unsafe { CGEventTapIsEnabled(port as CFMachPortRef) };
+            if !enabled {
+                log::warn!("macOS event tap found disabled by watchdog; re-enabling");
+                unsafe { CGEventTapEnable(port as CFMachPortRef, true) };
+                if !unsafe { CGEventTapIsEnabled(port as CFMachPortRef) } {
+                    log::warn!("macOS event tap stayed disabled (sleep/wake or Secure Input); recreating tap");
+                    restart_event_tap();
+                }
+            }
+        });
+    });
 }
 
 impl MacCapture {
@@ -212,50 +261,99 @@ impl MacCapture {
         if let Some(msg) = check_permissions(true) {
             return Err(anyhow!(msg));
         }
-        TX.set(tx).map_err(|_| anyhow!("capture already started"))?;
+        *TX.write() = Some(tx);
+        if ALIVE.load(Ordering::SeqCst) {
+            let cap = Arc::new(MacCapture);
+            cap.reset();
+            return Ok(cap);
+        }
+        start_watchdog();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
         std::thread::Builder::new().name("mac-event-tap".into()).spawn(move || {
             use CGEventType::*;
-            let events = vec![
-                MouseMoved,
-                LeftMouseDragged,
-                RightMouseDragged,
-                OtherMouseDragged,
-                LeftMouseDown,
-                LeftMouseUp,
-                RightMouseDown,
-                RightMouseUp,
-                OtherMouseDown,
-                OtherMouseUp,
-                ScrollWheel,
-                KeyDown,
-                KeyUp,
-                FlagsChanged,
-            ];
-            let tap = CGEventTap::new(
-                CGEventTapLocation::HID,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::Default,
-                events,
-                |_proxy, etype, event| tap_callback(etype, event),
-            );
-            let tap = match tap {
-                Ok(t) => t,
-                Err(()) => {
-                    let _ = ready_tx.try_send(Err("could not create event tap (check Accessibility and Input Monitoring permissions)".into()));
-                    return;
+            let mut ready_tx = Some(ready_tx);
+            let mut failures = 0u32;
+            loop {
+                let events = vec![
+                    MouseMoved,
+                    LeftMouseDragged,
+                    RightMouseDragged,
+                    OtherMouseDragged,
+                    LeftMouseDown,
+                    LeftMouseUp,
+                    RightMouseDown,
+                    RightMouseUp,
+                    OtherMouseDown,
+                    OtherMouseUp,
+                    ScrollWheel,
+                    KeyDown,
+                    KeyUp,
+                    FlagsChanged,
+                ];
+                let tap = CGEventTap::new(
+                    CGEventTapLocation::HID,
+                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapOptions::Default,
+                    events,
+                    |_proxy, etype, event| tap_callback(etype, event),
+                );
+                let tap = match tap {
+                    Ok(t) => {
+                        failures = 0;
+                        t
+                    }
+                    Err(()) => {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.try_send(Err("could not create event tap (check Accessibility and Input Monitoring permissions)".into()));
+                            break;
+                        }
+                        failures += 1;
+                        log::warn!("macOS event tap recreate failed (attempt {failures}); retrying");
+                        if failures >= 30 {
+                            log::error!("macOS event tap gave up after {failures} retries");
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis((500 * failures as u64).min(3000)));
+                        continue;
+                    }
+                };
+                TAP_PORT.store(tap.mach_port().as_concrete_TypeRef() as *mut c_void, Ordering::SeqCst);
+                let rl = CFRunLoop::get_current();
+                *TAP_LOOP.lock() = Some(rl.clone());
+                let source = match tap.mach_port().create_runloop_source(0) {
+                    Ok(s) => s,
+                    Err(()) => {
+                        TAP_PORT.store(std::ptr::null_mut(), Ordering::SeqCst);
+                        *TAP_LOOP.lock() = None;
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.try_send(Err("could not create event tap runloop source".into()));
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                };
+                rl.add_source(&source, unsafe { kCFRunLoopCommonModes });
+                tap.enable();
+                ALIVE.store(true, Ordering::SeqCst);
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.try_send(Ok(()));
                 }
-            };
-            TAP_PORT.store(tap.mach_port().as_concrete_TypeRef() as *mut c_void, Ordering::SeqCst);
-            let source = tap.mach_port().create_runloop_source(0).expect("runloop source");
-            CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
-            tap.enable();
-            let _ = ready_tx.try_send(Ok(()));
-            CFRunLoop::run_current();
-            drop(tap);
+                CFRunLoop::run_current();
+                // Run loop was stopped (watchdog/reset): clean up and recreate a fresh tap.
+                TAP_PORT.store(std::ptr::null_mut(), Ordering::SeqCst);
+                *TAP_LOOP.lock() = None;
+                rl.remove_source(&source, unsafe { kCFRunLoopCommonModes });
+                drop(source);
+                drop(tap);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            ALIVE.store(false, Ordering::SeqCst);
+            TAP_PORT.store(std::ptr::null_mut(), Ordering::SeqCst);
+            *TAP_LOOP.lock() = None;
         })?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Arc::new(MacCapture { hidden: AtomicBool::new(false) })),
+            Ok(Ok(())) => Ok(Arc::new(MacCapture)),
             Ok(Err(e)) => Err(anyhow!(e)),
             Err(_) => Err(anyhow!("event tap thread exited")),
         }
@@ -263,6 +361,19 @@ impl MacCapture {
 }
 
 impl Capture for MacCapture {
+    fn is_alive(&self) -> bool {
+        ALIVE.load(Ordering::Relaxed)
+    }
+    fn reset(&self) {
+        log::info!("macOS capture reset: releasing cursor association and recreating event tap");
+        GRABBED.store(false, Ordering::SeqCst);
+        PASS.store(false, Ordering::SeqCst);
+        IDLE_HIDDEN.store(false, Ordering::SeqCst);
+        HELD_MODS.lock().clear();
+        unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+        sync_cursor_hidden(false);
+        restart_event_tap();
+    }
     fn suspend(&self, _pointer: bool) -> bool {
         if !GRABBED.load(Ordering::SeqCst) {
             return false;
@@ -278,31 +389,46 @@ impl Capture for MacCapture {
         if GRABBED.load(Ordering::SeqCst) {
             return;
         }
-        if IDLE_HIDDEN.swap(hidden, Ordering::SeqCst) != hidden {
-            set_cursor_hidden(hidden);
-        }
+        IDLE_HIDDEN.store(hidden, Ordering::SeqCst);
+        sync_cursor_hidden(hidden);
     }
     fn grab(&self) -> bool {
-        if IDLE_HIDDEN.swap(false, Ordering::SeqCst) {
-            set_cursor_hidden(false);
+        if !ALIVE.load(Ordering::Relaxed) {
+            return false;
         }
+        let port = TAP_PORT.load(Ordering::SeqCst);
+        if port.is_null() {
+            return false;
+        }
+        let ok = unsafe {
+            if !CGEventTapIsEnabled(port as CFMachPortRef) {
+                CGEventTapEnable(port as CFMachPortRef, true);
+            }
+            CGEventTapIsEnabled(port as CFMachPortRef)
+        };
+        if !ok {
+            log::warn!("refusing macOS grab because event tap is disabled; recreating tap");
+            restart_event_tap();
+            return false;
+        }
+        IDLE_HIDDEN.store(false, Ordering::SeqCst);
+        PASS.store(false, Ordering::SeqCst);
         HELD_MODS.lock().clear();
         GRABBED.store(true, Ordering::SeqCst);
         unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
-        if !self.hidden.swap(true, Ordering::SeqCst) {
-            set_cursor_hidden(true);
-        }
+        sync_cursor_hidden(true);
         true
     }
     fn release(&self, x: i32, y: i32) {
         GRABBED.store(false, Ordering::SeqCst);
+        PASS.store(false, Ordering::SeqCst);
+        IDLE_HIDDEN.store(false, Ordering::SeqCst);
+        HELD_MODS.lock().clear();
         unsafe {
             CGWarpMouseCursorPosition(CGPoint::new(x as f64, y as f64));
             CGAssociateMouseAndMouseCursorPosition(1);
         }
-        if self.hidden.swap(false, Ordering::SeqCst) {
-            set_cursor_hidden(false);
-        }
+        sync_cursor_hidden(false);
     }
     fn screen(&self) -> Rect {
         desktop_bounds()

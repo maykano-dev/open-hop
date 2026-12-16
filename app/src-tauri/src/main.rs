@@ -290,6 +290,28 @@ fn stop(handle: AppHandle, app: State<App>) {
     update_tray(&handle, false);
 }
 
+/// Force-reset mouse/keyboard grabs and OS hooks without quitting the app.
+#[tauri::command]
+fn reset_input(app: State<App>) -> Result<(), String> {
+    let alive = {
+        let eng = app.engine.lock();
+        if let Some(e) = eng.as_ref() {
+            if e.status().running {
+                e.reset_input();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !alive && app.config.lock().enabled {
+        start_engine(&app)?;
+    }
+    Ok(())
+}
+
 /// Connecting to another computer with its code: this computer joins that
 /// one's group (it connects to it). Every computer can still use every
 /// screen with its own keyboard and mouse either way.
@@ -621,6 +643,7 @@ fn main() {
                         // With Shift: keep the pointer on this screen.
                         Code::Space if shortcut.mods.contains(tauri_plugin_global_shortcut::Modifiers::SHIFT) => engine.as_ref().map(|e| e.pin()).unwrap_or(()),
                         Code::Space => island::toggle(app),
+                        Code::KeyR => engine.as_ref().map(|e| e.reset_input()).unwrap_or(()),
                         Code::ArrowLeft => engine.as_ref().map(|e| e.jump(Side::Left)).unwrap_or(()),
                         Code::ArrowRight => engine.as_ref().map(|e| e.jump(Side::Right)).unwrap_or(()),
                         Code::ArrowUp => engine.as_ref().map(|e| e.jump(Side::Top)).unwrap_or(()),
@@ -645,6 +668,7 @@ fn main() {
             save_config,
             start,
             stop,
+            reset_input,
             set_layout,
             request_permission,
             toast_queue,
@@ -706,10 +730,11 @@ fn main() {
             let apps = MenuItem::with_id(app, "apps", "Apps on Every Computer", true, None::<&str>)?;
             let focus = MenuItem::with_id(app, "focus", "Focus on All Computers", true, None::<&str>)?;
             let lock = MenuItem::with_id(app, "lock", "Lock All Computers", true, None::<&str>)?;
+            let reset = MenuItem::with_id(app, "reset", "Reset Mouse & Keyboard (Ctrl+Alt+Shift+R)", true, None::<&str>)?;
             let on = app.state::<App>().config.lock().enabled;
             let toggle = MenuItem::with_id(app, "toggle", if on { "Turn OpenHop Off" } else { "Turn OpenHop On" }, true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit (starts again at login)", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &dock, &clips, &apps, &focus, &lock, &toggle, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &dock, &clips, &apps, &focus, &lock, &reset, &toggle, &quit])?;
             app.manage(TrayToggle(toggle.clone()));
             TrayIconBuilder::with_id("tray")
                 .icon(app.default_window_icon().cloned().expect("icon"))
@@ -733,6 +758,9 @@ fn main() {
                                 _ => hub.lock_all(),
                             }
                         }
+                    }
+                    "reset" => {
+                        let _ = reset_input(app.state::<App>());
                     }
                     "toggle" => {
                         let state = app.state::<App>();
@@ -769,6 +797,7 @@ fn main() {
                     // No letters: with Ctrl+Alt they're AltGr characters on many
                     // keyboards (ó, ł…) and other apps' shortcuts (Paste Special).
                     Shortcut::new(Some(all), Code::Space),
+                    Shortcut::new(Some(all), Code::KeyR),
                 ];
                 for sc in keys {
                     if let Err(e) = app.global_shortcut().register(sc) {
@@ -871,13 +900,19 @@ fn main() {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(4));
                     let state = handle.state::<App>();
-                    // On but not running (it failed to start, e.g. right after
-                    // the computer started, before the network or the desktop
-                    // was ready): keep trying.
+                    // On but not running (either failed to start at login, or the
+                    // engine thread exited unexpectedly): automatically restart it.
                     let enabled = state.config.lock().enabled;
-                    if enabled && state.engine.lock().is_none() && state.last_error.lock().is_some() {
+                    let needs_restart = {
+                        let eng = state.engine.lock();
+                        match eng.as_ref() {
+                            None => state.last_error.lock().is_some(),
+                            Some(e) => !e.status().running,
+                        }
+                    };
+                    if enabled && needs_restart {
                         match start_engine(&state) {
-                            Ok(()) => log::info!("started after an earlier failure"),
+                            Ok(()) => log::info!("started engine after an earlier stop/failure"),
                             Err(e) => log::info!("still can't start: {e}"),
                         }
                     }

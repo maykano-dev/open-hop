@@ -65,6 +65,13 @@ pub trait Capture: Send + Sync {
     /// another screen (so there's only ever one pointer). It comes back by
     /// itself as soon as this computer's own mouse or touchpad moves.
     fn idle_cursor(&self, _hidden: bool) {}
+    /// Whether the underlying OS input hook / capture loop is still running.
+    fn is_alive(&self) -> bool {
+        true
+    }
+    /// Force-reset grab, cursor visibility, and OS hooks/taps without
+    /// restarting the whole process.
+    fn reset(&self) {}
     /// Current local desktop bounds.
     fn screen(&self) -> Rect;
 }
@@ -104,15 +111,41 @@ pub fn monitors() -> Vec<Rect> {
     v
 }
 
+#[cfg(target_os = "linux")]
+fn with_x11<T>(mut f: impl FnMut(&x11rb::rust_connection::RustConnection, u32) -> Option<T>) -> Option<T> {
+    use parking_lot::Mutex;
+    use x11rb::connection::Connection;
+    static CONN: Mutex<Option<(x11rb::rust_connection::RustConnection, u32)>> = Mutex::new(None);
+    let mut guard = CONN.lock();
+    if guard.is_none() {
+        let (conn, n) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[n].root;
+        *guard = Some((conn, root));
+    }
+    let (conn, root) = guard.as_ref()?;
+    match f(conn, *root) {
+        Some(v) => Some(v),
+        None => {
+            // Connection may have died; drop it and retry once with a fresh one.
+            *guard = None;
+            let (conn, n) = x11rb::connect(None).ok()?;
+            let root = conn.setup().roots[n].root;
+            let res = f(&conn, root);
+            *guard = Some((conn, root));
+            res
+        }
+    }
+}
+
 fn monitors_now() -> Vec<Rect> {
     #[cfg(target_os = "linux")]
     {
-        use x11rb::connection::Connection;
         use x11rb::protocol::randr::ConnectionExt as _;
-        let Ok((conn, n)) = x11rb::connect(None) else { return vec![] };
-        let root = conn.setup().roots[n].root;
-        let Some(r) = conn.randr_get_monitors(root, true).ok().and_then(|c| c.reply().ok()) else { return vec![] };
-        return r.monitors.iter().map(|m| Rect { x: m.x as i32, y: m.y as i32, w: m.width as i32, h: m.height as i32 }).collect();
+        return with_x11(|conn, root| {
+            let r = conn.randr_get_monitors(root, true).ok()?.reply().ok()?;
+            Some(r.monitors.iter().map(|m| Rect { x: m.x as i32, y: m.y as i32, w: m.width as i32, h: m.height as i32 }).collect())
+        })
+        .unwrap_or_default();
     }
     #[cfg(windows)]
     {
@@ -152,12 +185,11 @@ fn monitors_now() -> Vec<Rect> {
 pub fn cursor_pos() -> Option<(i32, i32)> {
     #[cfg(target_os = "linux")]
     {
-        use x11rb::connection::Connection;
         use x11rb::protocol::xproto::ConnectionExt as _;
-        let (conn, n) = x11rb::connect(None).ok()?;
-        let root = conn.setup().roots[n].root;
-        let p = conn.query_pointer(root).ok()?.reply().ok()?;
-        return Some((p.root_x as i32, p.root_y as i32));
+        return with_x11(|conn, root| {
+            let p = conn.query_pointer(root).ok()?.reply().ok()?;
+            Some((p.root_x as i32, p.root_y as i32))
+        });
     }
     #[cfg(windows)]
     {
@@ -309,7 +341,7 @@ pub fn create_injector(override_screen: Option<Rect>, linux_backend: &str) -> Re
         };
         if use_uinput {
             let screen = override_screen.or_else(linux_x11::root_rect).unwrap_or(Rect { x: 0, y: 0, w: 1920, h: 1080 });
-            return Ok(Box::new(linux_uinput::UinputInjector::new(screen)?));
+            return Ok(Box::new(linux_uinput::UinputInjector::new(screen, override_screen)?));
         }
         return Ok(Box::new(linux_x11::X11Injector::new(override_screen)?));
     }
